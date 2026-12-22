@@ -21,6 +21,7 @@ const (
 	DefaultMCPServerID        = "copilot"
 	defaultPausedSessionTTL   = 10 * time.Minute
 	defaultSiblingGraceDelay  = 250 * time.Millisecond
+	defaultListedFallbackWait = 500 * time.Millisecond
 	defaultCheckpointTTL      = 60 * time.Minute
 	defaultMaxCheckpoints     = 64
 	defaultMaxCheckpointBytes = 32 << 20 // 32 MiB cap for cached KV blobs + checkpoints
@@ -927,9 +928,9 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						ps.close()
 						return nil, err
 					}
-					if expectedCalls > 0 {
+					if expectedCalls > 0 || len(pendingBatch) > 0 {
 						inlineHandled++
-						if len(pendingBatch)+inlineHandled >= expectedCalls {
+						if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
 							if len(pendingBatch) > 0 {
 								return pauseAndReturn(), nil
 							}
@@ -974,9 +975,9 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 					ps.close()
 					return nil, err
 				}
-				if expectedCalls > 0 {
+				if expectedCalls > 0 || len(pendingBatch) > 0 {
 					inlineHandled++
-					if len(pendingBatch)+inlineHandled >= expectedCalls {
+					if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
 						if len(pendingBatch) > 0 {
 							return pauseAndReturn(), nil
 						}
@@ -1062,6 +1063,11 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						inlineHandled = 0
 					} else if len(pendingBatch)+inlineHandled >= expectedCalls {
 						return pauseAndReturn(), nil
+					} else {
+						// Retain a bounded fallback timer while waiting for remaining sibling calls
+						// so an unreconciled count can never deadlock the turn.
+						graceTimer = time.NewTimer(defaultListedFallbackWait)
+						graceCh = graceTimer.C
 					}
 				}
 				if u.TurnEnded != nil {

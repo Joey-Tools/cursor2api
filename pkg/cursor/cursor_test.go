@@ -554,6 +554,55 @@ func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
 	}
 }
 
+func TestLateToolRequestsListedWithInlineRejectionDoesNotStall(t *testing.T) {
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			// Exact sequence: MCP A -> built-in Read B -> ToolRequestsListed(2).
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "exec-a",
+					McpArgs: &McpArgs{
+						Name: "copilot-a", ToolName: "a", ToolCallID: "call_a", Args: json.RawMessage(`{}`),
+					},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:       2,
+					ExecID:   "exec-read-b",
+					ReadArgs: json.RawMessage(`{"path":"/tmp/x"}`),
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 2},
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	res, err := sm.StartTurn(ctx, RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "run a",
+		Tools:    []McpToolDefinition{{Name: "copilot-a", ProviderIdentifier: "copilot", ToolName: "a"}},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn stalled or failed: %v", err)
+	}
+	if res.FinishReason != "tool_calls" || len(res.ToolCalls) != 1 || res.ToolCalls[0].ToolCallID != "call_a" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
 func TestFileCapabilityStoreReloadsExternalChanges(t *testing.T) {
 	capPath := filepath.Join(t.TempDir(), "capabilities.json")
 	daemonStore, err := NewFileCapabilityStore(capPath)
