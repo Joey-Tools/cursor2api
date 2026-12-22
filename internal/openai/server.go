@@ -168,6 +168,12 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		for _, alias := range m.Aliases {
 			add(alias)
 		}
+		if strings.HasPrefix(strings.ToLower(m.ModelID), "gemini-4-neon") && !m.MaxMode {
+			add(m.ModelID + "-1m")
+			for _, alias := range m.Aliases {
+				add(alias + "-1m")
+			}
+		}
 	}
 
 	writeJSON(w, http.StatusOK, ModelListResponse{
@@ -180,7 +186,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	var req ChatCompletionRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<20)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 48<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid JSON body: %v", err))
 		return
 	}
@@ -210,17 +216,26 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	trailingToolResults := ExtractTrailingToolResults(req.Messages)
+	trailingToolResults, err := ExtractTrailingToolResults(req.Messages)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	sysPrompt, userPrompt, images, err := BuildPrompts(req.Messages, cursorTools, toolConstraint)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 
 	completionID := "chatcmpl-" + randomHex(12)
 	created := time.Now().Unix()
 
 	if req.Stream {
-		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, cursorTools, toolConstraint, maxOutputTokens, trailingToolResults)
+		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, sysPrompt, userPrompt, images, cursorTools, maxOutputTokens, trailingToolResults)
 		return
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, maxOutputTokens, trailingToolResults, cursor.TurnCallbacks{})
+	result, err := s.executeTurn(r.Context(), resolvedModel, sysPrompt, userPrompt, images, cursorTools, maxOutputTokens, trailingToolResults, cursor.TurnCallbacks{})
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -264,8 +279,10 @@ func (s *Server) handleStreamingCompletion(
 	responseModel string,
 	resolvedModel cursor.UsableModel,
 	req *ChatCompletionRequest,
+	sysPrompt string,
+	userPrompt string,
+	images []cursor.ImageAttachment,
 	cursorTools []cursor.McpToolDefinition,
-	toolConstraint string,
 	maxOutputTokens int,
 	trailingToolResults []cursor.ToolResult,
 ) {
@@ -369,7 +386,7 @@ func (s *Server) handleStreamingCompletion(
 		},
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, maxOutputTokens, trailingToolResults, cb)
+	result, err := s.executeTurn(r.Context(), resolvedModel, sysPrompt, userPrompt, images, cursorTools, maxOutputTokens, trailingToolResults, cb)
 	if err != nil {
 		writeMu.Lock()
 		alreadyStarted := headersSent
@@ -439,9 +456,10 @@ func (s *Server) handleStreamingCompletion(
 func (s *Server) executeTurn(
 	ctx context.Context,
 	model cursor.UsableModel,
-	messages []ChatMessage,
+	sysPrompt string,
+	userPrompt string,
+	images []cursor.ImageAttachment,
 	cursorTools []cursor.McpToolDefinition,
-	toolConstraint string,
 	maxOutputTokens int,
 	trailingToolResults []cursor.ToolResult,
 	cb cursor.TurnCallbacks,
@@ -450,12 +468,11 @@ func (s *Server) executeTurn(
 	if s.cfg.AccountKeyFunc != nil {
 		accountKey = s.cfg.AccountKeyFunc(ctx)
 	}
-	sysPrompt, userPrompt := BuildPrompts(messages, cursorTools, toolConstraint)
 
 	if len(trailingToolResults) > 0 {
 		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, cursor.ContinueInput{
 			AccountKey:      accountKey,
-			ModelID:         model.ModelID,
+			Model:           model,
 			SystemPrompt:    sysPrompt,
 			Tools:           cursorTools,
 			MaxOutputTokens: maxOutputTokens,
@@ -470,6 +487,7 @@ func (s *Server) executeTurn(
 		Model:           model,
 		SystemPrompt:    sysPrompt,
 		UserText:        userPrompt,
+		Images:          images,
 		Tools:           cursorTools,
 		WorkspacePaths:  s.cfg.WorkspacePaths,
 		MaxOutputTokens: maxOutputTokens,

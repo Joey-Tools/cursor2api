@@ -52,12 +52,19 @@ type GetUsableModelsResponse struct {
 
 // UsableModel describes a model returned by Cursor AgentService/GetUsableModels.
 type UsableModel struct {
-	ModelID          string   `json:"modelId"`
-	DisplayModelID   string   `json:"displayModelId,omitempty"`
-	DisplayName      string   `json:"displayName,omitempty"`
-	DisplayNameShort string   `json:"displayNameShort,omitempty"`
-	Aliases          []string `json:"aliases,omitempty"`
-	MaxMode          bool     `json:"maxMode,omitempty"`
+	ModelID          string                `json:"modelId"`
+	DisplayModelID   string                `json:"displayModelId,omitempty"`
+	DisplayName      string                `json:"displayName,omitempty"`
+	DisplayNameShort string                `json:"displayNameShort,omitempty"`
+	Aliases          []string              `json:"aliases,omitempty"`
+	MaxMode          bool                  `json:"maxMode,omitempty"`
+	Parameters       []ModelParameterValue `json:"-"`
+}
+
+// ModelParameterValue sets a Cursor model parameter (e.g. id="context", value="1m").
+type ModelParameterValue struct {
+	ID    string `json:"id"`
+	Value string `json:"value"`
 }
 
 // AgentClientMessage is a client-to-server frame on agent.v1.AgentService/Run.
@@ -71,13 +78,14 @@ type AgentClientMessage struct {
 
 // AgentRunRequest initializes a Cursor agent run turn.
 type AgentRunRequest struct {
-	ConversationState  map[string]any      `json:"conversationState"`
-	Action             *ConversationAction `json:"action,omitempty"`
-	ModelDetails       *ModelDetails       `json:"modelDetails,omitempty"`
-	RequestedModel     *RequestedModel     `json:"requestedModel,omitempty"`
-	McpTools           *McpTools           `json:"mcpTools,omitempty"`
-	ConversationID     string              `json:"conversationId,omitempty"`
-	CustomSystemPrompt string              `json:"customSystemPrompt,omitempty"`
+	ConversationState          map[string]any      `json:"conversationState"`
+	Action                     *ConversationAction `json:"action,omitempty"`
+	ModelDetails               *ModelDetails       `json:"modelDetails,omitempty"`
+	RequestedModel             *RequestedModel     `json:"requestedModel,omitempty"`
+	McpTools                   *McpTools           `json:"mcpTools,omitempty"`
+	ConversationID             string              `json:"conversationId,omitempty"`
+	CustomSystemPrompt         string              `json:"customSystemPrompt,omitempty"`
+	ClientSupportsInlineImages bool                `json:"clientSupportsInlineImages,omitempty"`
 }
 
 // ModelDetails carries legacy model selection metadata alongside RequestedModel.
@@ -91,8 +99,9 @@ type ModelDetails struct {
 
 // RequestedModel identifies the requested Cursor model.
 type RequestedModel struct {
-	ModelID string `json:"modelId"`
-	MaxMode bool   `json:"maxMode,omitempty"`
+	ModelID    string                `json:"modelId"`
+	MaxMode    bool                  `json:"maxMode,omitempty"`
+	Parameters []ModelParameterValue `json:"parameters,omitempty"`
 }
 
 // ConversationAction carries a user message or control action.
@@ -109,9 +118,30 @@ type UserMessageAction struct {
 
 // UserMessage carries a prompt turn. Mode 1 = Ask, Mode 2 = Agent.
 type UserMessage struct {
-	Text      string `json:"text"`
-	MessageID string `json:"messageId"`
-	Mode      int    `json:"mode"`
+	Text            string           `json:"text"`
+	MessageID       string           `json:"messageId"`
+	SelectedContext *SelectedContext `json:"selectedContext,omitempty"`
+	Mode            int              `json:"mode"`
+}
+
+// SelectedContext carries inline attachments (such as user-provided images) for a turn.
+type SelectedContext struct {
+	SelectedImages []SelectedImage `json:"selectedImages,omitempty"`
+}
+
+// SelectedImage carries one inline base64-encoded image attachment in a UserMessage.
+type SelectedImage struct {
+	Data      string          `json:"data"`
+	UUID      string          `json:"uuid"`
+	Path      string          `json:"path,omitempty"`
+	Dimension *ImageDimension `json:"dimension,omitempty"`
+	MimeType  string          `json:"mimeType,omitempty"`
+}
+
+// ImageDimension describes pixel dimensions of an attached image.
+type ImageDimension struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
 }
 
 // RequestContext describes the client environment and declared MCP tools.
@@ -278,11 +308,17 @@ type McpSuccess struct {
 }
 
 type McpToolResultContentItem struct {
-	Text *McpTextContent `json:"text,omitempty"`
+	Text  *McpTextContent  `json:"text,omitempty"`
+	Image *McpImageContent `json:"image,omitempty"`
 }
 
 type McpTextContent struct {
 	Text string `json:"text"`
+}
+
+type McpImageContent struct {
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType"`
 }
 
 type McpError struct {

@@ -197,7 +197,7 @@ func TestContinueWithToolResultsHonorsCallerCancelAndUnblocksPump(t *testing.T) 
 	defer cancel()
 
 	_, matched, err := sm.ContinueWithToolResults(ctx, ContinueInput{
-		ModelID: "gemini-4-neon-high",
+		Model:   UsableModel{ModelID: "gemini-4-neon-high"},
 		Tools:   []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
 		Results: []ToolResult{{ToolCallID: "call_cancel_1", Content: "big output"}},
 	}, TurnCallbacks{})
@@ -519,6 +519,14 @@ func TestModelCatalogAliasResolution(t *testing.T) {
 	if m3.ModelID != "gemini-4-neon-xhigh" {
 		t.Fatalf("effort got %q, want gemini-4-neon-xhigh", m3.ModelID)
 	}
+	m4 := cat.ResolveWithEffort(context.Background(), "gemini-4-neon-1m", "", "xhigh")
+	if m4.ModelID != "gemini-4-neon-xhigh" || !m4.MaxMode || len(m4.Parameters) != 1 || m4.Parameters[0].ID != "context" || m4.Parameters[0].Value != "1m" {
+		t.Fatalf("1m suffix got %+v", m4)
+	}
+	m5 := cat.ResolveWithEffort(context.Background(), "gemini-4-neon[context=1m,effort=xhigh]", "", "")
+	if m5.ModelID != "gemini-4-neon-xhigh" || !m5.MaxMode || len(m5.Parameters) != 1 || m5.Parameters[0].Value != "1m" {
+		t.Fatalf("bracket 1m got %+v", m5)
+	}
 }
 
 func TestPerAccountCustomSystemPromptFallbackAndManualReprobeUpgrade(t *testing.T) {
@@ -791,7 +799,7 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 
 	var streamed bytes.Buffer
 	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
-		ModelID: "gemini-4-neon-high",
+		Model:   UsableModel{ModelID: "gemini-4-neon-high"},
 		Tools:   []McpToolDefinition{{Name: "copilot-get_weather", ProviderIdentifier: "copilot", ToolName: "get_weather"}},
 		Results: []ToolResult{{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`}},
 	}, TurnCallbacks{

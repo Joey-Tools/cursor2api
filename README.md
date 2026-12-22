@@ -7,7 +7,8 @@ Local, zero-dependency Go bridge that exposes your local Cursor CLI / Grok Build
 - **Direct HTTP/2 Connect+JSON upstream**: Speaks `agent.v1.AgentService/GetUsableModels` and bidirectional `agent.v1.AgentService/Run` directly using Go's standard library (zero external Go dependencies).
 - **Full structured tool-calling fidelity**: Maps OpenAI `tools` to Cursor `McpToolDefinition`s, intercepts `mcpArgs` tool invocations, pauses the live HTTP/2 stream, and hot-continues the exact same turn when the client posts back `role: "tool"` results (with automatic stateless fallback if a paused stream expires). Built-in Cursor tools (`shell`, `read`, `write`, `grep`, etc.) are rejected so the client retains full control over local execution.
 - **Per-account `customSystemPrompt` capability probing & fallback**: Prefers native `AgentRunRequest.customSystemPrompt`. If an account rejects it (`Custom system prompt is not enabled`), `cursor2api` records the downgrade per account (`<subject>@<endpoint>`) in `~/.config/cursor2api/capabilities.json` and seamlessly retries with `<system_instructions>` embedded in the user message. Users can manually upgrade at any time by re-probing (`cursor2api capability reprobe` or `POST /v1/capabilities/reprobe`).
-- **Reasoning effort & alias routing**: Resolves `gemini-4-neon` + OpenAI `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) directly to `gemini-4-neon-{low,medium,high,xhigh}`.
+- **1M context & reasoning effort routing**: Resolves `gemini-4-neon` + OpenAI `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) directly to `gemini-4-neon-{low,medium,high,xhigh}`, and supports `-1m` suffixes (e.g. `gemini-4-neon-1m`, `gemini-4-neon-xhigh-1m`) and Cursor bracket syntax (`gemini-4-neon[context=1m,effort=high]`) to enable `maxMode: true` + `context=1m`.
+- **Vision / image input**: Forwards base64 `data:image/{png,jpeg,gif,webp};base64,...` attachments in both user messages (`UserMessage.selectedContext.selectedImages`) and tool results (`McpImageContent`) with automatic dimension decoding; remote `http(s)://` image URLs are rejected to prevent SSRF.
 - **Upstream-ready layout for `sub2api`**: Core auth, protocol framing, capability store, model catalog, and session state machine live in `pkg/cursor` with zero HTTP-server or database coupling, matching `sub2api`'s `backend/internal/pkg/<provider>` pattern.
 
 ## Prerequisites
@@ -42,6 +43,19 @@ This builds `~/.local/bin/cursor2api`, generates a local bearer token at `~/.con
 
 ## GitHub Copilot Desktop / CLI BYOK Setup
 
+### GitHub Copilot Desktop App
+
+GitHub Copilot Desktop manages custom providers in its own Settings UI (`Settings → Model Providers`, stored in `~/.copilot/data.db` and macOS Keychain rather than `providers.json`). Add an **OpenAI-compatible** provider with:
+
+- **Base URL**: `http://127.0.0.1:8788/v1`
+- **Wire API**: `completions` (Chat Completions)
+- **API Key**: contents of `~/.config/cursor2api/token` (`pbcopy < ~/.config/cursor2api/token`)
+- **Model ID**: `gemini-4-neon-1m` (1M context window) or `gemini-4-neon` (300K default); `gemini-4-neon-{low,medium,high,xhigh}-1m` are also listed on `/v1/models`
+- **Max Prompt / Output Tokens**: `1000000` / `65536` for `-1m` (or `260000` / `32768` for 300K)
+- **Vision / Image Input**: enabled
+
+### GitHub Copilot CLI (`~/.copilot/providers.json`)
+
 Add `cursor2api` to `~/.copilot/providers.json` (preserving any existing `providers` / `models` entries):
 
 ```json
@@ -57,26 +71,36 @@ Add `cursor2api` to `~/.copilot/providers.json` (preserving any existing `provid
   ],
   "models": [
     {
+      "id": "gemini-4-neon-1m",
+      "provider": "cursor2api",
+      "modelId": "gemini-4-neon",
+      "wireModel": "gemini-4-neon-1m",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 65536,
+      "capabilities": {
+        "supports": {
+          "vision": true
+        }
+      }
+    },
+    {
       "id": "gemini-4-neon",
       "provider": "cursor2api",
       "modelId": "gemini-4-neon",
       "wireModel": "gemini-4-neon",
-      "maxPromptTokens": 200000,
-      "maxOutputTokens": 32768
-    },
-    {
-      "id": "gemini-4-neon-xhigh",
-      "provider": "cursor2api",
-      "modelId": "gemini-4-neon",
-      "wireModel": "gemini-4-neon-xhigh",
-      "maxPromptTokens": 200000,
-      "maxOutputTokens": 32768
+      "maxPromptTokens": 260000,
+      "maxOutputTokens": 32768,
+      "capabilities": {
+        "supports": {
+          "vision": true
+        }
+      }
     }
   ]
 }
 ```
 
-Then restart GitHub Copilot Desktop (or CLI) and select `cursor2api/gemini-4-neon` from the model picker (or run `copilot --model cursor2api/gemini-4-neon`).
+Then run `copilot --model cursor2api/gemini-4-neon-1m` (or select it via `/model`).
 
 ## Per-Account Capability Management (`customSystemPrompt`)
 
