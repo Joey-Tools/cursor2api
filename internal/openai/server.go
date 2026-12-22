@@ -227,15 +227,44 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	clientSessionID := strings.TrimSpace(r.Header.Get("X-Client-Session-Id"))
+	var (
+		prefixHash  string
+		deltaText   string
+		deltaImages []cursor.ImageAttachment
+	)
+	if len(trailingToolResults) == 0 {
+		if ph, dt, di, ok := SplitDeltaForCheckpoint(req.Messages); ok {
+			prefixHash = ph
+			deltaText = dt
+			deltaImages = di
+		}
+	}
+
 	completionID := "chatcmpl-" + randomHex(12)
 	created := time.Now().Unix()
 
+	turnOpts := turnRequestOptions{
+		clientSessionID:     clientSessionID,
+		model:               resolvedModel,
+		messages:            req.Messages,
+		sysPrompt:           sysPrompt,
+		userPrompt:          userPrompt,
+		images:              images,
+		prefixHistoryHash:   prefixHash,
+		deltaUserText:       deltaText,
+		deltaImages:         deltaImages,
+		cursorTools:         cursorTools,
+		maxOutputTokens:     maxOutputTokens,
+		trailingToolResults: trailingToolResults,
+	}
+
 	if req.Stream {
-		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, sysPrompt, userPrompt, images, cursorTools, maxOutputTokens, trailingToolResults)
+		s.handleStreamingCompletion(w, r, completionID, created, responseModel, &req, turnOpts)
 		return
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, sysPrompt, userPrompt, images, cursorTools, maxOutputTokens, trailingToolResults, cursor.TurnCallbacks{})
+	result, err := s.executeTurn(r.Context(), turnOpts, cursor.TurnCallbacks{})
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -271,20 +300,29 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type turnRequestOptions struct {
+	clientSessionID     string
+	model               cursor.UsableModel
+	messages            []ChatMessage
+	sysPrompt           string
+	userPrompt          string
+	images              []cursor.ImageAttachment
+	prefixHistoryHash   string
+	deltaUserText       string
+	deltaImages         []cursor.ImageAttachment
+	cursorTools         []cursor.McpToolDefinition
+	maxOutputTokens     int
+	trailingToolResults []cursor.ToolResult
+}
+
 func (s *Server) handleStreamingCompletion(
 	w http.ResponseWriter,
 	r *http.Request,
 	completionID string,
 	created int64,
 	responseModel string,
-	resolvedModel cursor.UsableModel,
 	req *ChatCompletionRequest,
-	sysPrompt string,
-	userPrompt string,
-	images []cursor.ImageAttachment,
-	cursorTools []cursor.McpToolDefinition,
-	maxOutputTokens int,
-	trailingToolResults []cursor.ToolResult,
+	opts turnRequestOptions,
 ) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -386,7 +424,7 @@ func (s *Server) handleStreamingCompletion(
 		},
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, sysPrompt, userPrompt, images, cursorTools, maxOutputTokens, trailingToolResults, cb)
+	result, err := s.executeTurn(r.Context(), opts, cb)
 	if err != nil {
 		writeMu.Lock()
 		alreadyStarted := headersSent
@@ -455,13 +493,7 @@ func (s *Server) handleStreamingCompletion(
 
 func (s *Server) executeTurn(
 	ctx context.Context,
-	model cursor.UsableModel,
-	sysPrompt string,
-	userPrompt string,
-	images []cursor.ImageAttachment,
-	cursorTools []cursor.McpToolDefinition,
-	maxOutputTokens int,
-	trailingToolResults []cursor.ToolResult,
+	opts turnRequestOptions,
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
 	accountKey := ""
@@ -469,29 +501,45 @@ func (s *Server) executeTurn(
 		accountKey = s.cfg.AccountKeyFunc(ctx)
 	}
 
-	if len(trailingToolResults) > 0 {
-		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, cursor.ContinueInput{
+	var (
+		res *cursor.TurnResult
+		err error
+	)
+	if len(opts.trailingToolResults) > 0 {
+		var matched bool
+		if res, matched, err = s.cfg.Sessions.ContinueWithToolResults(ctx, cursor.ContinueInput{
 			AccountKey:      accountKey,
-			Model:           model,
-			SystemPrompt:    sysPrompt,
-			Tools:           cursorTools,
-			MaxOutputTokens: maxOutputTokens,
-			Results:         trailingToolResults,
+			Model:           opts.model,
+			SystemPrompt:    opts.sysPrompt,
+			Tools:           opts.cursorTools,
+			MaxOutputTokens: opts.maxOutputTokens,
+			Results:         opts.trailingToolResults,
 		}, cb); matched {
+			if err == nil && res != nil && res.FinishReason == "stop" && res.Checkpoint != nil {
+				s.cfg.Sessions.SaveCheckpoint(HashConversationHistory(opts.messages, res.Text), res.Checkpoint)
+			}
 			return res, err
 		}
 	}
 
-	return s.cfg.Sessions.StartTurn(ctx, cursor.RunTurnInput{
-		AccountKey:      accountKey,
-		Model:           model,
-		SystemPrompt:    sysPrompt,
-		UserText:        userPrompt,
-		Images:          images,
-		Tools:           cursorTools,
-		WorkspacePaths:  s.cfg.WorkspacePaths,
-		MaxOutputTokens: maxOutputTokens,
+	res, err = s.cfg.Sessions.StartTurn(ctx, cursor.RunTurnInput{
+		AccountKey:        accountKey,
+		ClientSessionID:   opts.clientSessionID,
+		Model:             opts.model,
+		SystemPrompt:      opts.sysPrompt,
+		UserText:          opts.userPrompt,
+		Images:            opts.images,
+		Tools:             opts.cursorTools,
+		WorkspacePaths:    s.cfg.WorkspacePaths,
+		MaxOutputTokens:   opts.maxOutputTokens,
+		PrefixHistoryHash: opts.prefixHistoryHash,
+		DeltaUserText:     opts.deltaUserText,
+		DeltaImages:       opts.deltaImages,
 	}, cb)
+	if err == nil && res != nil && res.FinishReason == "stop" && res.Checkpoint != nil {
+		s.cfg.Sessions.SaveCheckpoint(HashConversationHistory(opts.messages, res.Text), res.Checkpoint)
+	}
+	return res, err
 }
 
 func resolveMaxOutputTokens(maxTokens, maxCompTokens *int) (int, error) {

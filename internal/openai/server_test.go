@@ -278,8 +278,8 @@ func TestToolChoiceConstraints(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tool_choice=none got %d: %s", rec.Code, rec.Body.String())
 	}
-	if lastReq.McpTools != nil || lastReq.Action.UserMessageAction.UserMessage.Mode != 1 {
-		t.Fatalf("expected no tools & Ask mode for tool_choice=none, got tools=%v mode=%d", lastReq.McpTools, lastReq.Action.UserMessageAction.UserMessage.Mode)
+	if lastReq.McpTools != nil || lastReq.Action.UserMessageAction.UserMessage.Mode != cursor.AgentModeAsk {
+		t.Fatalf("expected no tools & Ask mode (%d) for tool_choice=none, got tools=%v mode=%d", cursor.AgentModeAsk, lastReq.McpTools, lastReq.Action.UserMessageAction.UserMessage.Mode)
 	}
 
 	// tool_choice: specific function must filter upstream tools to ONLY that function
@@ -727,5 +727,91 @@ func TestVisionAnd1MContextForwarding(t *testing.T) {
 	}
 	if openCount != prevOpenCount {
 		t.Fatalf("expected no upstream stream opened for escaped overflow, got delta=%d", openCount-prevOpenCount)
+	}
+}
+
+func TestCheckpointReuseForSameSessionAndFork(t *testing.T) {
+	var seenRuns []*cursor.AgentRunRequest
+	opener := fakeOpener{
+		fn: func(_ context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+			seenRuns = append(seenRuns, initial.RunRequest)
+			turnNum := len(seenRuns)
+			fs := &fakeStream{inCh: make(chan fakeRecv, 8)}
+			if turnNum == 1 {
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					KvServerMessage: &cursor.KvServerMessage{
+						ID:          1,
+						SetBlobArgs: &cursor.SetBlobArgs{BlobID: "blob-1", BlobData: "b2s="},
+					},
+				}}
+			}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				ConversationCheckpointUpdate: json.RawMessage(`{"turns":["t` + string(rune('0'+turnNum)) + `"]}`),
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TextDelta: &cursor.TextDeltaUpdate{Text: "reply-" + string(rune('0'+turnNum))},
+				},
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 100, OutputTokens: 10, CacheReadTokens: 80},
+				},
+			}}
+			return fs, nil
+		},
+	}
+
+	srv := newTestServer(t, "test-tok", opener)
+	post := func(sessionID, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer test-tok")
+		req.Header.Set("X-Client-Session-Id", sessionID)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Turn 1 (sess-A): cold start
+	rec1 := post("sess-A", `{"model":"gemini-4-neon","messages":[{"role":"system","content":"sys"},{"role":"user","content":"first"}]}`)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn1: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 ChatCompletionResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if resp1.Usage == nil || resp1.Usage.PromptTokensDetails == nil || resp1.Usage.PromptTokensDetails.CachedTokens != 80 {
+		t.Fatalf("expected cached_tokens=80 in usage, got %+v", resp1.Usage)
+	}
+
+	// Turn 2 (same sess-A): must reuse ConversationID + ConversationState + send ONLY delta "second"
+	rec2 := post("sess-A", `{"model":"gemini-4-neon","messages":[{"role":"system","content":"sys"},{"role":"user","content":"first"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"second"}]}`)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if seenRuns[1].ConversationID != seenRuns[0].ConversationID {
+		t.Fatalf("same session should reuse conversationId: got %q vs %q", seenRuns[1].ConversationID, seenRuns[0].ConversationID)
+	}
+	if string(seenRuns[1].ConversationState) != `{"turns":["t1"]}` {
+		t.Fatalf("expected resumed checkpoint state, got %s", string(seenRuns[1].ConversationState))
+	}
+	if seenRuns[1].Action.UserMessageAction.UserMessage.Text != "second" {
+		t.Fatalf("expected delta user text 'second', got %q", seenRuns[1].Action.UserMessageAction.UserMessage.Text)
+	}
+
+	// Turn 2 FORK (different sess-B, same prefix through reply-1): must clone ConversationState with a NEW ConversationID
+	recFork := post("sess-B", `{"model":"gemini-4-neon","messages":[{"role":"system","content":"sys"},{"role":"user","content":"first"},{"role":"assistant","content":"reply-1"},{"role":"user","content":"forked-branch"}]}`)
+	if recFork.Code != http.StatusOK {
+		t.Fatalf("fork: %d %s", recFork.Code, recFork.Body.String())
+	}
+	if seenRuns[2].ConversationID == seenRuns[0].ConversationID {
+		t.Fatalf("forked session must receive a fresh conversationId, reused %q", seenRuns[2].ConversationID)
+	}
+	if string(seenRuns[2].ConversationState) != `{"turns":["t1"]}` {
+		t.Fatalf("forked session should inherit parent checkpoint state, got %s", string(seenRuns[2].ConversationState))
+	}
+	if seenRuns[2].Action.UserMessageAction.UserMessage.Text != "forked-branch" {
+		t.Fatalf("expected delta user text 'forked-branch', got %q", seenRuns[2].Action.UserMessageAction.UserMessage.Text)
 	}
 }

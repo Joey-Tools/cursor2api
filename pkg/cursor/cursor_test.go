@@ -336,10 +336,10 @@ func TestOpenRunStreamPreservesEarlyHTTPErrorOnLargeUpload(t *testing.T) {
 	largeText := string(bytes.Repeat([]byte("a"), 2<<20))
 	_, err := client.OpenRunStream(context.Background(), &AgentClientMessage{
 		RunRequest: &AgentRunRequest{
-			ConversationState: map[string]any{},
+			ConversationState: json.RawMessage("{}"),
 			Action: &ConversationAction{
 				UserMessageAction: &UserMessageAction{
-					UserMessage: &UserMessage{Text: largeText, MessageID: "m1", Mode: 1},
+					UserMessage: &UserMessage{Text: largeText, MessageID: "m1", Mode: AgentModeAsk},
 				},
 			},
 		},
@@ -390,6 +390,85 @@ func TestMaxOutputTokensChunkInvariance(t *testing.T) {
 	}
 	if single.FinishReason != "length" || charByChar.FinishReason != "length" {
 		t.Fatalf("expected length finish reason: single=%q charByChar=%q", single.FinishReason, charByChar.FinishReason)
+	}
+}
+
+func TestInteractionQueryAllowlistPrecheckAndOutOfOrderToolRequestsListed(t *testing.T) {
+	var sentResponses []*AgentClientMessage
+	opener := mockOpener{
+		open: func(_ context.Context, initial *AgentClientMessage) (Stream, error) {
+			if initial.RunRequest.Action.UserMessageAction.UserMessage.Mode != AgentModeAgent {
+				t.Fatalf("expected AgentModeAgent (%d) with tools, got %d", AgentModeAgent, initial.RunRequest.Action.UserMessageAction.UserMessage.Mode)
+			}
+			ms := newMockStream(func(msg *AgentClientMessage, inCh chan recvItem) {
+				sentResponses = append(sentResponses, msg)
+				if msg.InteractionResponse != nil && msg.InteractionResponse.SwitchModeRequestResponse != nil {
+					// Send MCP allowlist precheck next.
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:                       10,
+							ExecID:                   "exec-precheck",
+							McpAllowlistPrecheckArgs: json.RawMessage(`{"toolName":"a"}`),
+						},
+					}}
+					return
+				}
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpAllowlistPrecheckResult != nil {
+					// Emit tool_a BEFORE ToolRequestsListed(callCount=2), then tool_b.
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:     11,
+							ExecID: "exec-a",
+							McpArgs: &McpArgs{
+								Name: "copilot-a", ToolName: "a", ToolCallID: "call_a", Args: json.RawMessage(`{}`),
+							},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 2},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:     12,
+							ExecID: "exec-b",
+							McpArgs: &McpArgs{
+								Name: "copilot-b", ToolName: "b", ToolCallID: "call_b", Args: json.RawMessage(`{}`),
+							},
+						},
+					}}
+				}
+			})
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionQuery: &InteractionQuery{
+					ID:                     1,
+					SwitchModeRequestQuery: json.RawMessage(`{"targetMode":"AGENT"}`),
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "run a and b",
+		Tools: []McpToolDefinition{
+			{Name: "copilot-a", ProviderIdentifier: "copilot", ToolName: "a"},
+			{Name: "copilot-b", ProviderIdentifier: "copilot", ToolName: "b"},
+		},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if res.FinishReason != "tool_calls" || len(res.ToolCalls) != 2 {
+		t.Fatalf("expected 2 batched tool calls, got %+v", res)
+	}
+	if len(sentResponses) < 2 || sentResponses[0].InteractionResponse == nil || sentResponses[1].ExecClientMessage.McpAllowlistPrecheckResult == nil || !sentResponses[1].ExecClientMessage.McpAllowlistPrecheckResult.Allowlisted {
+		t.Fatalf("unexpected protocol replies: %+v", sentResponses)
 	}
 }
 
