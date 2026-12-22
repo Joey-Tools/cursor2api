@@ -1,99 +1,110 @@
-# Codex-Gated Repository Template
+# cursor2api
 
-This template starts a repository with the Codex review gate v2 workflows on
-the default branch. It also includes a modular CI generator for adding
-project-specific formatter, linter, test, and benchmark entrypoints after a
-repository is created from the template.
+Local, zero-dependency Go bridge that exposes your local Cursor CLI / Grok Build subscription (`https://api2.cursor.sh`, including `gemini-4-neon-*`) as a standard OpenAI-compatible HTTP API (`/v1/models`, `/v1/chat/completions`) for GitHub Copilot Desktop, Copilot CLI, and future `sub2api` integration.
 
-## Included
+## Features
 
-- `.github/workflows/codex-review-gate.yml` (read-only pull-request verifier)
-- `.github/workflows/codex-review-gate-controller.yml` (review-event and manual controller)
-- `.github/CODEOWNERS` (control-plane ownership)
-- `rulesets/codex-review-gate.json` (Disabled v2 ruleset import template)
-- `.gitignore`
-- `scripts/setup-ci.mjs`
-- this README
+- **Direct HTTP/2 Connect+JSON upstream**: Speaks `agent.v1.AgentService/GetUsableModels` and bidirectional `agent.v1.AgentService/Run` directly using Go's standard library (zero external Go dependencies).
+- **Full structured tool-calling fidelity**: Maps OpenAI `tools` to Cursor `McpToolDefinition`s, intercepts `mcpArgs` tool invocations, pauses the live HTTP/2 stream, and hot-continues the exact same turn when the client posts back `role: "tool"` results (with automatic stateless fallback if a paused stream expires). Built-in Cursor tools (`shell`, `read`, `write`, `grep`, etc.) are rejected so the client retains full control over local execution.
+- **Per-account `customSystemPrompt` capability probing & fallback**: Prefers native `AgentRunRequest.customSystemPrompt`. If an account rejects it (`Custom system prompt is not enabled`), `cursor2api` records the downgrade per account (`<subject>@<endpoint>`) in `~/.config/cursor2api/capabilities.json` and seamlessly retries with `<system_instructions>` embedded in the user message. Users can manually upgrade at any time by re-probing (`cursor2api capability reprobe` or `POST /v1/capabilities/reprobe`).
+- **Reasoning effort & alias routing**: Resolves `gemini-4-neon` + OpenAI `reasoning_effort` (`low`, `medium`, `high`, `xhigh`) directly to `gemini-4-neon-{low,medium,high,xhigh}`.
+- **Upstream-ready layout for `sub2api`**: Core auth, protocol framing, capability store, model catalog, and session state machine live in `pkg/cursor` with zero HTTP-server or database coupling, matching `sub2api`'s `backend/internal/pkg/<provider>` pattern.
 
-The verifier uses `JoeyTeng/codex-review-gate-action@v2` and produces the native
-`codex/github-review-gate` check for each ready pull request head. The separate
-controller handles official Codex comments and exact-head manual reconciliation;
-it has no scheduled job. The floating major-version reference is intentional:
-compatible v2 releases can reach consumers without changing each repository.
-The included ruleset file is only an import template; copying it does not
-activate repository protection.
+## Prerequisites
 
-## Generate Project CI
+- macOS (or Linux) with Go 1.24+
+- An authenticated Cursor CLI (`agent status`) or `CURSOR_API_KEY` / `GROK_BUILD_API_KEY`
 
-Run the setup script from a new repository created from this template:
+## Quick Start
 
 ```bash
-node scripts/setup-ci.mjs
+# Build
+go build -o ~/.local/bin/cursor2api ./cmd/cursor2api
+
+# Verify credentials and available Gemini Neon models
+cursor2api status
+cursor2api models --filter neon
+
+# Start locally on 127.0.0.1:8788
+export CURSOR2API_TOKEN="$(openssl rand -hex 24)"
+cursor2api serve --addr 127.0.0.1:8788
 ```
 
-With no arguments, the script opens an interactive selector. For repeatable setup,
-pass modules explicitly:
+### Persistent macOS Install (`launchd`)
+
+Each Mac (for example P62J and Joey's Mac mini) can run its own independent local `cursor2api` instance:
 
 ```bash
-node scripts/setup-ci.mjs --tool js-ts --tool python --tool docker --tool markdown
-node scripts/setup-ci.mjs --all --benchmark --dry-run
+./scripts/install-macos.sh
 ```
 
-The script writes `.github/workflows/ci.yml` plus the selected tool configs. It is
-idempotent when generated files have not changed. If a target file already exists
-with different content, the script refuses to overwrite it unless `--force` is
-provided. Use `--dry-run` to inspect planned writes first.
+This builds `~/.local/bin/cursor2api`, generates a local bearer token at `~/.config/cursor2api/token` (`0600`), and installs `~/Library/LaunchAgents/io.github.joey-tools.cursor2api.plist` listening on `127.0.0.1:8788`.
 
-Supported modules:
+## GitHub Copilot Desktop / CLI BYOK Setup
 
-- `js-ts`: pnpm, ESLint, Prettier, Vite, and Vitest.
-- `python`: uv, Ruff, Pyright, and pytest.
-- `swift`: swift-format, SwiftLint, and `swift test`.
-- `go`: `gofmt`, `go vet`, and `go test`.
-- `rust`: `cargo fmt`, `cargo clippy`, and `cargo test`.
-- `github-actions`: actionlint.
-- `bash`: shfmt, shellcheck, and `bash -n`.
-- `markdown`: Prettier and markdownlint-cli2.
-- `docker`: hadolint and `docker buildx build --check`.
+Add `cursor2api` to `~/.copilot/providers.json` (preserving any existing `providers` / `models` entries):
 
-`--benchmark` creates `scripts/benchmark.sh` only. It does not create or enable a
-benchmark workflow, and benchmark commands are not part of the default PR gate.
-The script includes benchmark entries for JavaScript/TypeScript, Python, Go, and
-Rust when those modules are selected.
+```json
+{
+  "providers": [
+    {
+      "name": "cursor2api",
+      "type": "openai",
+      "wireApi": "completions",
+      "baseUrl": "http://127.0.0.1:8788/v1",
+      "apiKey": "<contents of ~/.config/cursor2api/token>"
+    }
+  ],
+  "models": [
+    {
+      "id": "gemini-4-neon",
+      "provider": "cursor2api",
+      "modelId": "gemini-4-neon",
+      "wireModel": "gemini-4-neon",
+      "maxPromptTokens": 200000,
+      "maxOutputTokens": 32768
+    },
+    {
+      "id": "gemini-4-neon-xhigh",
+      "provider": "cursor2api",
+      "modelId": "gemini-4-neon",
+      "wireModel": "gemini-4-neon-xhigh",
+      "maxPromptTokens": 200000,
+      "maxOutputTokens": 32768
+    }
+  ]
+}
+```
 
-## After Creating a Repository
+Then restart GitHub Copilot Desktop (or CLI) and select `cursor2api/gemini-4-neon` from the model picker (or run `copilot --model cursor2api/gemini-4-neon`).
 
-1. Add the project source, tests, and license.
-2. Run `node scripts/setup-ci.mjs` and commit the generated CI/tooling files.
-3. Install or lock generated dependencies where applicable, such as `pnpm install`
-   for JavaScript/TypeScript or Markdown modules.
-4. Confirm both gate workflows and `.github/CODEOWNERS` are on the default
-   branch. Set the control-plane owner in CODEOWNERS to an eligible maintainer.
-5. Follow the [canonical v2 installation guide](https://github.com/Joey-Tools/codex-review-gate/blob/master/docs/install/human.md):
-   import or stage `rulesets/codex-review-gate.json` as Disabled, verify
-   `codex/github-review-gate` with a
-   separate harmless canary PR, then activate and read back the ruleset. Do not
-   require the v2 check while its workflow exists only on a feature branch.
-   If migrating an existing v1 repository, keep the old requirement active
-   until the v2 ruleset is verified Active, then remove only the legacy gate.
+## Per-Account Capability Management (`customSystemPrompt`)
 
-## Optional GitHub Actions Variables
-
-- `CODEX_REVIEW_GATE_AUTO_REQUEST=true`: opt in to automatic Codex review
-  requests after a ready PR's verifier fails. It is disabled by default. The
-  action refetches the PR and rejects drafts before posting a request.
-- `CODEX_REVIEW_GATE_USE_UBUNTU_LATEST=true`: use `ubuntu-latest` when the
-  default `ubuntu-slim` runner is unsuitable.
-- `CODEX_REVIEW_GATE_LIMITS_PROFILE=expanded`: raise the bounded scan profile
-  for repositories with exceptionally large pull requests (default: `default`).
-
-Set these as organization or repository Actions variables; a repository value
-overrides an organization value with the same name.
-
-## Template Maintenance
-
-Run the generator tests with Node's built-in test runner:
+Each machine persists account capabilities in `~/.config/cursor2api/capabilities.json` (overridable via `--capabilities-file` or `CURSOR2API_CAPABILITIES_FILE`):
 
 ```bash
-node --test test/setup-ci.node-test.mjs
+# Inspect recorded capabilities
+cursor2api capability show
+
+# Manually upgrade by re-probing whether Cursor now enables customSystemPrompt
+cursor2api capability reprobe
+
+# Or trigger a live re-probe against the running daemon
+curl -X POST http://127.0.0.1:8788/v1/capabilities/reprobe \
+  -H "Authorization: Bearer $(cat ~/.config/cursor2api/token)"
+
+# Clear cached capability state (re-probes lazily on the next request)
+cursor2api capability reset
+```
+
+## Compatibility with `codex-delegate`
+
+`cursor2api` operates purely at the local HTTP LLM inference layer (`127.0.0.1:8788` and `~/.config/cursor2api/`). It does not modify `~/.cursor/mcp.json`, `~/.grok/`, `~/.codex-delegate/`, or `~/.copilot/data.db`, and preserves structured OpenAI tool calls so GitHub Copilot Desktop can invoke `codex-delegate` via `bash` or stdio MCP without interference.
+
+## Development & Tests
+
+```bash
+gofmt -l .
+go vet ./...
+go test -race -v ./...
 ```

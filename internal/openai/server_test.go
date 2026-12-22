@@ -1,0 +1,219 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Joey-Tools/cursor2api/pkg/cursor"
+)
+
+type fakeStream struct {
+	mu     sync.Mutex
+	inCh   chan fakeRecv
+	onSend func(*cursor.AgentClientMessage, chan fakeRecv)
+	closed bool
+}
+
+type fakeRecv struct {
+	msg *cursor.AgentServerMessage
+	err error
+}
+
+func (f *fakeStream) Send(msg *cursor.AgentClientMessage) error {
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	f.mu.Unlock()
+	if f.onSend != nil {
+		f.onSend(msg, f.inCh)
+	}
+	return nil
+}
+
+func (f *fakeStream) Recv() (*cursor.AgentServerMessage, error) {
+	item, ok := <-f.inCh
+	if !ok {
+		return nil, io.EOF
+	}
+	return item.msg, item.err
+}
+
+func (f *fakeStream) CloseSend() error { return nil }
+func (f *fakeStream) Close() error {
+	f.mu.Lock()
+	if !f.closed {
+		f.closed = true
+		close(f.inCh)
+	}
+	f.mu.Unlock()
+	return nil
+}
+
+type fakeOpener struct {
+	fn func(context.Context, *cursor.AgentClientMessage) (cursor.Stream, error)
+}
+
+func (o fakeOpener) OpenRunStream(ctx context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+	return o.fn(ctx, initial)
+}
+
+func newTestServer(t *testing.T, token string, opener cursor.StreamOpener) *Server {
+	t.Helper()
+	cat := cursor.NewModelCatalog(func(context.Context) ([]cursor.UsableModel, error) {
+		return []cursor.UsableModel{
+			{
+				ModelID:        "gemini-4-neon-high",
+				DisplayModelID: "gemini-4-neon-high",
+				DisplayName:    "Gemini Neon High",
+				Aliases:        []string{"gemini-4-neon"},
+			},
+		}, nil
+	}, time.Minute)
+	sm := cursor.NewSessionManager(opener, time.Minute)
+	t.Cleanup(sm.Close)
+	return NewServer(ServerConfig{
+		AuthToken:      token,
+		DefaultModel:   "gemini-4-neon-high",
+		ExposeThinking: true,
+		Catalog:        cat,
+		Sessions:       sm,
+	})
+}
+
+func TestModelsAndAuthMiddleware(t *testing.T) {
+	srv := newTestServer(t, "secret-token", fakeOpener{})
+
+	// Missing auth -> 401
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("got %d, want 401", rec.Code)
+	}
+
+	// Valid Bearer auth -> 200 with canonical + alias
+	req = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	var list ModelListResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Data) != 2 || list.Data[0].ID != "gemini-4-neon-high" || list.Data[1].ID != "gemini-4-neon" {
+		t.Fatalf("unexpected model list: %+v", list.Data)
+	}
+}
+
+func TestStreamingToolCallAndContinuation(t *testing.T) {
+	openCount := 0
+	opener := fakeOpener{
+		fn: func(_ context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+			openCount++
+			fs := &fakeStream{
+				inCh: make(chan fakeRecv, 16),
+				onSend: func(msg *cursor.AgentClientMessage, ch chan fakeRecv) {
+					if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpResult != nil {
+						ch <- fakeRecv{msg: &cursor.AgentServerMessage{
+							InteractionUpdate: &cursor.InteractionUpdate{
+								ThinkingDelta: &cursor.ThinkingDeltaUpdate{Text: "Checking result."},
+							},
+						}}
+						ch <- fakeRecv{msg: &cursor.AgentServerMessage{
+							InteractionUpdate: &cursor.InteractionUpdate{
+								TextDelta: &cursor.TextDeltaUpdate{Text: "Done: 42"},
+							},
+						}}
+						ch <- fakeRecv{msg: &cursor.AgentServerMessage{
+							InteractionUpdate: &cursor.InteractionUpdate{
+								TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 50, OutputTokens: 8},
+							},
+						}}
+					}
+				},
+			}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					ToolRequestsListed: &cursor.ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				ExecServerMessage: &cursor.ExecServerMessage{
+					ID:     7,
+					ExecID: "exec-calc",
+					McpArgs: &cursor.McpArgs{
+						Name:       "copilot-calc",
+						ToolName:   "calc",
+						ToolCallID: "call_calc_1",
+						Args:       map[string]any{"expr": "6*7"},
+					},
+				},
+			}}
+			return fs, nil
+		},
+	}
+
+	srv := newTestServer(t, "", opener)
+
+	// Turn 1: streaming request with tool -> returns SSE with tool_calls
+	body1 := `{
+		"model": "gemini-4-neon",
+		"stream": true,
+		"messages": [{"role": "user", "content": "Compute 6*7"}],
+		"tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
+	}`
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body1))
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	sse1 := rec1.Body.String()
+	if !strings.Contains(sse1, `"tool_calls"`) || !strings.Contains(sse1, `"call_calc_1"`) || !strings.Contains(sse1, `data: [DONE]`) {
+		t.Fatalf("unexpected SSE turn1: %s", sse1)
+	}
+
+	// Turn 2: non-streaming request supplying role=tool result -> resumes same live stream!
+	body2 := `{
+		"model": "gemini-4-neon",
+		"stream": false,
+		"messages": [
+			{"role": "user", "content": "Compute 6*7"},
+			{"role": "assistant", "tool_calls": [{"id": "call_calc_1", "type": "function", "function": {"name": "calc", "arguments": "{\"expr\":\"6*7\"}"}}]},
+			{"role": "tool", "tool_call_id": "call_calc_1", "content": "42"}
+		],
+		"tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
+	}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body2))
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if openCount != 1 {
+		t.Fatalf("expected hot continuation to reuse 1 stream, opened %d", openCount)
+	}
+	var resp2 ChatCompletionResponse
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp2.Choices) != 1 || resp2.Choices[0].Message.Content == nil || *resp2.Choices[0].Message.Content != "Done: 42" {
+		t.Fatalf("unexpected turn2 resp: %+v", resp2)
+	}
+	if resp2.Choices[0].Message.ReasoningContent != "Checking result." {
+		t.Fatalf("expected reasoning_content, got %q", resp2.Choices[0].Message.ReasoningContent)
+	}
+}
