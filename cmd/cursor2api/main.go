@@ -71,6 +71,7 @@ Environment variables:
   CURSOR2API_ENDPOINT            Cursor API base URL (default: https://api2.cursor.sh)
   CURSOR2API_DEFAULT_MODEL       Fallback model ID (default: gemini-4-neon-high)
   CURSOR2API_EXPOSE_THINKING     Emit reasoning_content deltas (default: true)
+  CURSOR2API_STREAM_IDLE_TIMEOUT Fail fast after upstream silence/heartbeat-only stall (default: 90s)
   CURSOR_API_KEY / GROK_BUILD_API_KEY  Optional direct Cursor bearer token override
 `)
 }
@@ -118,6 +119,13 @@ func runServe(args []string) {
 	defaultModel := fs.String("default-model", envOr("CURSOR2API_DEFAULT_MODEL", cursor.DefaultModelID), "Default Cursor model ID")
 	exposeThinking := fs.Bool("expose-thinking", envBool("CURSOR2API_EXPOSE_THINKING", true), "Expose thinking deltas as reasoning_content")
 	pausedTTL := fs.Duration("paused-ttl", 10*time.Minute, "Max lifetime for a paused tool-call stream waiting for tool results")
+	idleTimeoutDefault := 90 * time.Second
+	if raw := strings.TrimSpace(os.Getenv("CURSOR2API_STREAM_IDLE_TIMEOUT")); raw != "" {
+		if parsed, err := time.ParseDuration(raw); err == nil {
+			idleTimeoutDefault = parsed
+		}
+	}
+	streamIdleTimeout := fs.Duration("stream-idle-timeout", idleTimeoutDefault, "Fail fast if upstream Cursor sends no substantive event (excluding heartbeats) for this duration (0 disables)")
 	_ = fs.Parse(args)
 
 	authToken := strings.TrimSpace(*token)
@@ -141,6 +149,8 @@ func runServe(args []string) {
 	}
 	catalog := cursor.NewModelCatalog(client.GetUsableModels, 5*time.Minute)
 	sessions := cursor.NewSessionManager(client, *pausedTTL, capStore)
+	sessions.SetStreamIdleTimeout(*streamIdleTimeout)
+	sessions.SetLogger(log.Printf)
 	defer sessions.Close()
 
 	srvHandler := openai.NewServer(openai.ServerConfig{
@@ -151,6 +161,7 @@ func runServe(args []string) {
 		Sessions:       sessions,
 		AuthStatusFunc: client.TokenProvider().Status,
 		AccountKeyFunc: client.TokenProvider().AccountKey,
+		Logger:         log.Printf,
 	})
 
 	httpSrv := &http.Server{

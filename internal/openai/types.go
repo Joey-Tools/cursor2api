@@ -27,6 +27,7 @@ type ChatMessage struct {
 	Name       string          `json:"name,omitempty"`
 	ToolCalls  []ToolCall      `json:"tool_calls,omitempty"`
 	ToolCallID string          `json:"tool_call_id,omitempty"`
+	IsError    bool            `json:"is_error,omitempty"`
 }
 
 type Tool struct {

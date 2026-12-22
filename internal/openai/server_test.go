@@ -815,3 +815,32 @@ func TestCheckpointReuseForSameSessionAndFork(t *testing.T) {
 		t.Fatalf("expected delta user text 'forked-branch', got %q", seenRuns[2].Action.UserMessageAction.UserMessage.Text)
 	}
 }
+
+func TestStalledUpstreamReturnsGatewayTimeout(t *testing.T) {
+	opener := fakeOpener{
+		fn: func(_ context.Context, _ *cursor.AgentClientMessage) (cursor.Stream, error) {
+			return &fakeStream{inCh: make(chan fakeRecv, 4)}, nil
+		},
+	}
+	cat := cursor.NewModelCatalog(func(context.Context) ([]cursor.UsableModel, error) {
+		return []cursor.UsableModel{{ModelID: "gemini-4-neon-high"}}, nil
+	}, time.Minute)
+	sm := cursor.NewSessionManager(opener, time.Minute)
+	sm.SetStreamIdleTimeout(40 * time.Millisecond)
+	t.Cleanup(sm.Close)
+
+	srv := NewServer(ServerConfig{
+		AuthToken:    "test-tok",
+		DefaultModel: "gemini-4-neon-high",
+		Catalog:      cat,
+		Sessions:     sm,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"gemini-4-neon-high","messages":[{"role":"user","content":"ping"}]}`))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on stalled stream, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

@@ -249,6 +249,7 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 			ToolCallID: m.ToolCallID,
 			Content:    txt,
 			Images:     imgs,
+			IsError:    m.IsError,
 		})
 	}
 	return out, nil

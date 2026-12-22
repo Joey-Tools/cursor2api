@@ -77,12 +77,34 @@ const (
 
 // AgentClientMessage is a client-to-server frame on agent.v1.AgentService/Run.
 type AgentClientMessage struct {
-	RunRequest          *AgentRunRequest     `json:"runRequest,omitempty"`
-	ExecClientMessage   *ExecClientMessage   `json:"execClientMessage,omitempty"`
-	KvClientMessage     *KvClientMessage     `json:"kvClientMessage,omitempty"`
-	ConversationAction  *ConversationAction  `json:"conversationAction,omitempty"`
-	InteractionResponse *InteractionResponse `json:"interactionResponse,omitempty"`
-	ClientHeartbeat     *struct{}            `json:"clientHeartbeat,omitempty"`
+	RunRequest               *AgentRunRequest          `json:"runRequest,omitempty"`
+	ExecClientMessage        *ExecClientMessage        `json:"execClientMessage,omitempty"`
+	ExecClientControlMessage *ExecClientControlMessage `json:"execClientControlMessage,omitempty"`
+	KvClientMessage          *KvClientMessage          `json:"kvClientMessage,omitempty"`
+	ConversationAction       *ConversationAction       `json:"conversationAction,omitempty"`
+	InteractionResponse      *InteractionResponse      `json:"interactionResponse,omitempty"`
+	ClientHeartbeat          *struct{}                 `json:"clientHeartbeat,omitempty"`
+}
+
+// ExecClientControlMessage carries control frames (such as streamClose for shellStreamArgs
+// or throw for unsupported/failed exec requests) on agent.v1.AgentService/Run.
+type ExecClientControlMessage struct {
+	StreamClose *ExecClientStreamClose `json:"streamClose,omitempty"`
+	Throw       *ExecClientThrow       `json:"throw,omitempty"`
+	Heartbeat   *ExecClientHeartbeat   `json:"heartbeat,omitempty"`
+}
+
+type ExecClientStreamClose struct {
+	ID uint32 `json:"id"`
+}
+
+type ExecClientThrow struct {
+	ID    uint32 `json:"id"`
+	Error string `json:"error"`
+}
+
+type ExecClientHeartbeat struct {
+	ID uint32 `json:"id"`
 }
 
 // AgentRunRequest initializes a Cursor agent run turn.
@@ -125,7 +147,7 @@ type UserMessageAction struct {
 	RequestContext *RequestContext `json:"requestContext,omitempty"`
 }
 
-// UserMessage carries a prompt turn. Mode 1 = Ask, Mode 2 = Agent.
+// UserMessage carries a prompt turn. Mode 1 = Agent, Mode 2 = Ask.
 type UserMessage struct {
 	Text            string           `json:"text"`
 	MessageID       string           `json:"messageId"`
@@ -155,8 +177,12 @@ type ImageDimension struct {
 
 // RequestContext describes the client environment and declared MCP tools.
 type RequestContext struct {
-	Env   *RequestContextEnv  `json:"env,omitempty"`
-	Tools []McpToolDefinition `json:"tools,omitempty"`
+	Env                        *RequestContextEnv  `json:"env,omitempty"`
+	Tools                      []McpToolDefinition `json:"tools,omitempty"`
+	WebSearchEnabled           *bool               `json:"webSearchEnabled,omitempty"`
+	WebFetchEnabled            *bool               `json:"webFetchEnabled,omitempty"`
+	ReadLintsEnabled           *bool               `json:"readLintsEnabled,omitempty"`
+	SearchConversationsEnabled *bool               `json:"searchConversationsEnabled,omitempty"`
 }
 
 // RequestContextEnv describes the host environment metadata required by Cursor.
@@ -185,6 +211,7 @@ type McpToolDefinition struct {
 type AgentServerMessage struct {
 	InteractionUpdate            *InteractionUpdate `json:"interactionUpdate,omitempty"`
 	ExecServerMessage            *ExecServerMessage `json:"execServerMessage,omitempty"`
+	ExecServerControlMessage     json.RawMessage    `json:"execServerControlMessage,omitempty"`
 	KvServerMessage              *KvServerMessage   `json:"kvServerMessage,omitempty"`
 	ConversationCheckpointUpdate json.RawMessage    `json:"conversationCheckpointUpdate,omitempty"`
 	InteractionQuery             *InteractionQuery  `json:"interactionQuery,omitempty"`
@@ -197,23 +224,29 @@ type InteractionQuery struct {
 	AskQuestionInteractionQuery json.RawMessage `json:"askQuestionInteractionQuery,omitempty"`
 	SwitchModeRequestQuery      json.RawMessage `json:"switchModeRequestQuery,omitempty"`
 	CreatePlanRequestQuery      json.RawMessage `json:"createPlanRequestQuery,omitempty"`
+	SetupVmEnvironmentArgs      json.RawMessage `json:"setupVmEnvironmentArgs,omitempty"`
 	WebFetchRequestQuery        json.RawMessage `json:"webFetchRequestQuery,omitempty"`
+	PrManagementRequestQuery    json.RawMessage `json:"prManagementRequestQuery,omitempty"`
 	McpAuthRequestQuery         json.RawMessage `json:"mcpAuthRequestQuery,omitempty"`
 	GenerateImageRequestQuery   json.RawMessage `json:"generateImageRequestQuery,omitempty"`
+	ReplaceEnvArgs              json.RawMessage `json:"replaceEnvArgs,omitempty"`
 	ConnectScmRequestQuery      json.RawMessage `json:"connectScmRequestQuery,omitempty"`
 }
 
 // InteractionResponse replies to an InteractionQuery so the server never stalls waiting for UI input.
 type InteractionResponse struct {
-	ID                             uint32                `json:"id"`
-	WebSearchRequestResponse       *RejectedOnlyResponse `json:"webSearchRequestResponse,omitempty"`
-	AskQuestionInteractionResponse *AskQuestionResponse  `json:"askQuestionInteractionResponse,omitempty"`
-	SwitchModeRequestResponse      *ApprovedOrRejected   `json:"switchModeRequestResponse,omitempty"`
-	CreatePlanRequestResponse      *RejectedOnlyResponse `json:"createPlanRequestResponse,omitempty"`
-	WebFetchRequestResponse        *RejectedOnlyResponse `json:"webFetchRequestResponse,omitempty"`
-	McpAuthRequestResponse         *RejectedOnlyResponse `json:"mcpAuthRequestResponse,omitempty"`
-	GenerateImageRequestResponse   *RejectedOnlyResponse `json:"generateImageRequestResponse,omitempty"`
-	ConnectScmRequestResponse      *RejectedOnlyResponse `json:"connectScmRequestResponse,omitempty"`
+	ID                             uint32                    `json:"id"`
+	WebSearchRequestResponse       *RejectedOnlyResponse     `json:"webSearchRequestResponse,omitempty"`
+	AskQuestionInteractionResponse *AskQuestionResponse      `json:"askQuestionInteractionResponse,omitempty"`
+	SwitchModeRequestResponse      *ApprovedOrRejected       `json:"switchModeRequestResponse,omitempty"`
+	CreatePlanRequestResponse      *CreatePlanResponse       `json:"createPlanRequestResponse,omitempty"`
+	SetupVmEnvironmentResult       *SetupVmEnvironmentResult `json:"setupVmEnvironmentResult,omitempty"`
+	WebFetchRequestResponse        *RejectedOnlyResponse     `json:"webFetchRequestResponse,omitempty"`
+	PrManagementResult             *GenericErrorResult       `json:"prManagementResult,omitempty"`
+	McpAuthRequestResponse         *RejectedOnlyResponse     `json:"mcpAuthRequestResponse,omitempty"`
+	GenerateImageRequestResponse   *RejectedOnlyResponse     `json:"generateImageRequestResponse,omitempty"`
+	ReplaceEnvResult               *ReplaceEnvResult         `json:"replaceEnvResult,omitempty"`
+	ConnectScmRequestResponse      *RejectedOnlyResponse     `json:"connectScmRequestResponse,omitempty"`
 }
 
 type ApprovedOrRejected struct {
@@ -226,7 +259,19 @@ type RejectedOnlyResponse struct {
 }
 
 type AskQuestionResponse struct {
-	Result *ReasonOnly `json:"result,omitempty"`
+	Result *GenericRejected `json:"result,omitempty"`
+}
+
+type CreatePlanResponse struct {
+	Result *GenericErrorResult `json:"result,omitempty"`
+}
+
+type SetupVmEnvironmentResult struct {
+	Success *struct{} `json:"success,omitempty"`
+}
+
+type ReplaceEnvResult struct {
+	Failure *ErrorOnly `json:"failure,omitempty"`
 }
 
 // InteractionUpdate carries streaming text, thinking, tool lifecycle, and usage updates.
@@ -300,7 +345,35 @@ type ExecServerMessage struct {
 	ListMcpResourcesExecArgs      json.RawMessage `json:"listMcpResourcesExecArgs,omitempty"`
 	ReadMcpResourceExecArgs       json.RawMessage `json:"readMcpResourceExecArgs,omitempty"`
 	SubagentArgs                  json.RawMessage `json:"subagentArgs,omitempty"`
+	SubagentAwaitArgs             json.RawMessage `json:"subagentAwaitArgs,omitempty"`
+	ForceBackgroundShellArgs      json.RawMessage `json:"forceBackgroundShellArgs,omitempty"`
+	ForceBackgroundSubagentArgs   json.RawMessage `json:"forceBackgroundSubagentArgs,omitempty"`
+	WriteShellStdinArgs           json.RawMessage `json:"writeShellStdinArgs,omitempty"`
+	ExecuteHookArgs               json.RawMessage `json:"executeHookArgs,omitempty"`
+	RecordScreenArgs              json.RawMessage `json:"recordScreenArgs,omitempty"`
+	ComputerUseArgs               json.RawMessage `json:"computerUseArgs,omitempty"`
+	ComputerUseEndTurnArgs        json.RawMessage `json:"computerUseEndTurnArgs,omitempty"`
+	CanvasDiagnosticsArgs         json.RawMessage `json:"canvasDiagnosticsArgs,omitempty"`
+	ConversationSearchArgs        json.RawMessage `json:"conversationSearchArgs,omitempty"`
+	AgentStoreConflictArgs        json.RawMessage `json:"agentStoreConflictArgs,omitempty"`
+	GitDiffRequest                json.RawMessage `json:"gitDiffRequest,omitempty"`
 	SmartModeClassifierArgs       json.RawMessage `json:"smartModeClassifierArgs,omitempty"`
+}
+
+// ShellExecArgs parses the relevant fields of Cursor's shellArgs / shellStreamArgs payload.
+type ShellExecArgs struct {
+	Command          string `json:"command"`
+	WorkingDirectory string `json:"workingDirectory,omitempty"`
+	ToolCallID       string `json:"toolCallId,omitempty"`
+	Description      string `json:"description,omitempty"`
+}
+
+// ReadExecArgs parses the relevant fields of Cursor's readArgs / redactedReadArgs payload.
+type ReadExecArgs struct {
+	Path       string `json:"path"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+	Offset     int    `json:"offset,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
 }
 
 // McpArgs holds the structured invocation of a registered MCP tool.
@@ -324,8 +397,10 @@ type ExecClientMessage struct {
 	ShellAllowlistPrecheckResult    *AllowlistPrecheckResult `json:"shellAllowlistPrecheckResult,omitempty"`
 	WebFetchAllowlistPrecheckResult *AllowlistPrecheckResult `json:"webFetchAllowlistPrecheckResult,omitempty"`
 	ShellResult                     *ShellResult             `json:"shellResult,omitempty"`
+	ShellStream                     *ShellStream             `json:"shellStream,omitempty"`
 	MiniSweAgentBashResult          *ShellResult             `json:"miniSweAgentBashResult,omitempty"`
 	ReadResult                      *ReadResult              `json:"readResult,omitempty"`
+	RedactedReadResult              *ReadResult              `json:"redactedReadResult,omitempty"`
 	WriteResult                     *WriteResult             `json:"writeResult,omitempty"`
 	DeleteResult                    *GenericRejected         `json:"deleteResult,omitempty"`
 	GrepResult                      *GenericErrorResult      `json:"grepResult,omitempty"`
@@ -336,7 +411,30 @@ type ExecClientMessage struct {
 	ListMcpResourcesExecResult      *GenericRejected         `json:"listMcpResourcesExecResult,omitempty"`
 	ReadMcpResourceExecResult       *GenericRejected         `json:"readMcpResourceExecResult,omitempty"`
 	SubagentResult                  *GenericErrorResult      `json:"subagentResult,omitempty"`
+	SubagentAwaitResult             *GenericErrorResult      `json:"subagentAwaitResult,omitempty"`
+	ForceBackgroundShellResult      *ForceBackgroundResult   `json:"forceBackgroundShellResult,omitempty"`
+	ForceBackgroundSubagentResult   *ForceBackgroundResult   `json:"forceBackgroundSubagentResult,omitempty"`
+	WriteShellStdinResult           *GenericErrorResult      `json:"writeShellStdinResult,omitempty"`
+	ExecuteHookResult               *ExecuteHookResult       `json:"executeHookResult,omitempty"`
+	RecordScreenResult              *RecordScreenResult      `json:"recordScreenResult,omitempty"`
+	ComputerUseResult               *GenericErrorResult      `json:"computerUseResult,omitempty"`
+	ComputerUseEndTurnResult        *struct{}                `json:"computerUseEndTurnResult,omitempty"`
+	CanvasDiagnosticsResult         *GenericErrorResult      `json:"canvasDiagnosticsResult,omitempty"`
+	ConversationSearchResult        *GenericErrorResult      `json:"conversationSearchResult,omitempty"`
+	AgentStoreConflictResult        *GenericErrorResult      `json:"agentStoreConflictResult,omitempty"`
 	SmartModeClassifierResult       *GenericErrorResult      `json:"smartModeClassifierResult,omitempty"`
+}
+
+type ForceBackgroundResult struct {
+	Status int `json:"status"`
+}
+
+type ExecuteHookResult struct {
+	Response *struct{} `json:"response,omitempty"`
+}
+
+type RecordScreenResult struct {
+	Failure *ErrorOnly `json:"failure,omitempty"`
 }
 
 type AllowlistPrecheckResult struct {
@@ -395,7 +493,46 @@ type McpError struct {
 }
 
 type ShellResult struct {
+	Success  *ShellSuccess  `json:"success,omitempty"`
+	Failure  *ShellFailure  `json:"failure,omitempty"`
 	Rejected *ShellRejected `json:"rejected,omitempty"`
+}
+
+type ShellSuccess struct {
+	Command          string `json:"command"`
+	WorkingDirectory string `json:"workingDirectory"`
+	ExitCode         int    `json:"exitCode"`
+	Stdout           string `json:"stdout,omitempty"`
+	Stderr           string `json:"stderr,omitempty"`
+}
+
+type ShellFailure struct {
+	Command          string `json:"command"`
+	WorkingDirectory string `json:"workingDirectory"`
+	ExitCode         int    `json:"exitCode"`
+	Stdout           string `json:"stdout,omitempty"`
+	Stderr           string `json:"stderr,omitempty"`
+}
+
+type ShellStream struct {
+	Start    *ShellStreamStart  `json:"start,omitempty"`
+	Stdout   *ShellStreamOutput `json:"stdout,omitempty"`
+	Stderr   *ShellStreamOutput `json:"stderr,omitempty"`
+	Exit     *ShellStreamExit   `json:"exit,omitempty"`
+	Rejected *ShellRejected     `json:"rejected,omitempty"`
+}
+
+type ShellStreamStart struct {
+	Command string `json:"command,omitempty"`
+}
+
+type ShellStreamOutput struct {
+	Data string `json:"data"`
+}
+
+type ShellStreamExit struct {
+	Code uint32 `json:"code"`
+	Cwd  string `json:"cwd"`
 }
 
 type ShellRejected struct {
@@ -405,7 +542,24 @@ type ShellRejected struct {
 }
 
 type ReadResult struct {
+	Success  *ReadSuccess  `json:"success,omitempty"`
+	Error    *ReadError    `json:"error,omitempty"`
 	Rejected *PathRejected `json:"rejected,omitempty"`
+}
+
+type ReadSuccess struct {
+	Path         string `json:"path"`
+	Content      string `json:"content,omitempty"`
+	Data         string `json:"data,omitempty"`
+	TotalLines   int    `json:"totalLines,omitempty"`
+	FileSize     int64  `json:"fileSize,omitempty"`
+	RangeApplied bool   `json:"rangeApplied,omitempty"`
+	Redacted     bool   `json:"redacted,omitempty"`
+}
+
+type ReadError struct {
+	Path  string `json:"path"`
+	Error string `json:"error"`
 }
 
 type WriteResult struct {
