@@ -18,9 +18,13 @@ import (
 )
 
 const (
-	DefaultMCPServerID       = "copilot"
-	defaultPausedSessionTTL  = 10 * time.Minute
-	defaultSiblingGraceDelay = 60 * time.Millisecond
+	DefaultMCPServerID        = "copilot"
+	defaultPausedSessionTTL   = 10 * time.Minute
+	defaultSiblingGraceDelay  = 250 * time.Millisecond
+	defaultListedFallbackWait = 500 * time.Millisecond
+	defaultCheckpointTTL      = 60 * time.Minute
+	defaultMaxCheckpoints     = 64
+	defaultMaxCheckpointBytes = 32 << 20 // 32 MiB cap for cached KV blobs + checkpoints
 )
 
 // StreamOpener opens a bidirectional AgentService/Run stream.
@@ -76,11 +80,33 @@ type TurnResult struct {
 	ToolCalls    []ToolCallRequest
 	Usage        Usage
 	FinishReason string // "stop" or "tool_calls"
+
+	// Checkpoint carries the completed turn's Cursor ConversationState + KV blobs
+	// when FinishReason == "stop", allowing callers to cache it for prefix-cache reuse
+	// on follow-up turns and forked sessions.
+	Checkpoint *ConversationCheckpoint
+}
+
+// ConversationCheckpoint holds an immutable snapshot of a completed Cursor turn
+// (ConversationState + KV blobs) that can be resumed in-place or cloned for forks.
+type ConversationCheckpoint struct {
+	ConversationID   string
+	ClientSessionID  string
+	AccountKey       string
+	ModelFingerprint string
+	SystemPromptHash string
+	ToolsHash        string
+	State            json.RawMessage
+	Blobs            map[string]string
+	ByteSize         int
+	CreatedAt        time.Time
+	LastUsedAt       time.Time
 }
 
 // RunTurnInput describes a fresh turn against Cursor AgentService/Run.
 type RunTurnInput struct {
 	AccountKey      string
+	ClientSessionID string
 	Model           UsableModel
 	SystemPrompt    string
 	UserText        string
@@ -89,6 +115,14 @@ type RunTurnInput struct {
 	WorkspacePaths  []string
 	ConversationID  string
 	MaxOutputTokens int
+
+	// Optional prefix-cache continuation fields: when PrefixHistoryHash matches a
+	// cached ConversationCheckpoint for the same account/model/systemPrompt/tools,
+	// StartTurn resumes from that checkpoint using DeltaUserText/DeltaImages instead
+	// of replaying the full conversation history.
+	PrefixHistoryHash string
+	DeltaUserText     string
+	DeltaImages       []ImageAttachment
 }
 
 // ContinueInput specifies the matching context and tool outputs for resuming a paused stream.
@@ -101,19 +135,24 @@ type ContinueInput struct {
 	Results         []ToolResult
 }
 
-// SessionManager coordinates live Cursor turns and hot-paused tool-call continuations.
+// SessionManager coordinates live Cursor turns, hot-paused tool-call continuations,
+// and content-addressed conversation checkpoints for cross-turn and forked prefix-cache reuse.
 type SessionManager struct {
-	opener    StreamOpener
-	caps      CapabilityStore
-	pausedTTL time.Duration
-	now       func() time.Time
+	opener        StreamOpener
+	caps          CapabilityStore
+	pausedTTL     time.Duration
+	checkpointTTL time.Duration
+	now           func() time.Time
 
-	mu     sync.Mutex
-	paused map[string]*pausedSession // keyed by sorted tool_call_id signature and individual tool_call_id
+	mu              sync.Mutex
+	paused          map[string]*pausedSession // keyed by sorted tool_call_id signature and individual tool_call_id
+	checkpoints     map[string]*ConversationCheckpoint
+	checkpointBytes int
 }
 
 type pausedSession struct {
 	id               string
+	clientSessionID  string
 	accountKey       string
 	modelFingerprint string
 	systemPromptHash string
@@ -121,6 +160,7 @@ type pausedSession struct {
 	stream           Stream
 	cancel           context.CancelFunc
 	blobs            map[string]string
+	lastCheckpoint   json.RawMessage
 	reqCtx           *RequestContext
 	tools            []McpToolDefinition
 	pending          map[string]ToolCallRequest // toolCallID -> request metadata
@@ -149,12 +189,107 @@ func NewSessionManager(opener StreamOpener, pausedTTL time.Duration, caps ...Cap
 		store = NewMemoryCapabilityStore()
 	}
 	return &SessionManager{
-		opener:    opener,
-		caps:      store,
-		pausedTTL: pausedTTL,
-		now:       time.Now,
-		paused:    make(map[string]*pausedSession),
+		opener:        opener,
+		caps:          store,
+		pausedTTL:     pausedTTL,
+		checkpointTTL: defaultCheckpointTTL,
+		now:           time.Now,
+		paused:        make(map[string]*pausedSession),
+		checkpoints:   make(map[string]*ConversationCheckpoint),
 	}
+}
+
+// SaveCheckpoint stores a completed turn's checkpoint indexed by its content-addressed
+// prefix key so both follow-up turns in the same session and forked sessions can reuse
+// Cursor's ConversationState + KV blobs for prefix caching.
+func (m *SessionManager) SaveCheckpoint(historyHash string, cp *ConversationCheckpoint) {
+	if historyHash == "" || cp == nil || len(cp.State) == 0 {
+		return
+	}
+	key := checkpointCacheKey(cp.AccountKey, cp.ModelFingerprint, cp.SystemPromptHash, cp.ToolsHash, historyHash)
+	now := m.now()
+	cp.CreatedAt = now
+	cp.LastUsedAt = now
+	cp.ByteSize = estimateCheckpointBytes(cp)
+	if cp.ByteSize > defaultMaxCheckpointBytes {
+		m.deleteCheckpoint(key)
+		return
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.evictExpiredCheckpointsLocked(now)
+	if old, ok := m.checkpoints[key]; ok {
+		m.checkpointBytes -= old.ByteSize
+	}
+	m.checkpoints[key] = cp
+	m.checkpointBytes += cp.ByteSize
+
+	for len(m.checkpoints) > defaultMaxCheckpoints || m.checkpointBytes > defaultMaxCheckpointBytes {
+		if !m.evictOldestCheckpointLocked(key) {
+			break
+		}
+	}
+}
+
+func (m *SessionManager) lookupCheckpoint(accountKey, modelFP, sysHash, toolsHash, historyHash string) (string, *ConversationCheckpoint) {
+	if historyHash == "" {
+		return "", nil
+	}
+	key := checkpointCacheKey(accountKey, modelFP, sysHash, toolsHash, historyHash)
+	now := m.now()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.evictExpiredCheckpointsLocked(now)
+	cp, ok := m.checkpoints[key]
+	if !ok {
+		return "", nil
+	}
+	cp.LastUsedAt = now
+	return key, cp
+}
+
+func (m *SessionManager) deleteCheckpoint(key string) {
+	if key == "" {
+		return
+	}
+	m.mu.Lock()
+	if old, ok := m.checkpoints[key]; ok {
+		m.checkpointBytes -= old.ByteSize
+		delete(m.checkpoints, key)
+	}
+	m.mu.Unlock()
+}
+
+func (m *SessionManager) evictExpiredCheckpointsLocked(now time.Time) {
+	cutoff := now.Add(-m.checkpointTTL)
+	for k, cp := range m.checkpoints {
+		if cp.LastUsedAt.Before(cutoff) {
+			m.checkpointBytes -= cp.ByteSize
+			delete(m.checkpoints, k)
+		}
+	}
+}
+
+func (m *SessionManager) evictOldestCheckpointLocked(keepKey string) bool {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, cp := range m.checkpoints {
+		if k == keepKey {
+			continue
+		}
+		if oldestKey == "" || cp.LastUsedAt.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = cp.LastUsedAt
+		}
+	}
+	if oldestKey == "" {
+		return false
+	}
+	m.checkpointBytes -= m.checkpoints[oldestKey].ByteSize
+	delete(m.checkpoints, oldestKey)
+	return true
 }
 
 // Capabilities returns the backing per-account CapabilityStore.
@@ -188,7 +323,7 @@ func (m *SessionManager) ProbeCustomSystemPrompt(ctx context.Context, accountKey
 		Model:        model,
 		SystemPrompt: "Reply with OK.",
 		UserText:     "OK",
-	}, TurnCallbacks{}, false)
+	}, TurnCallbacks{}, false, nil)
 	now := m.now().UTC()
 	if err != nil {
 		if IsCustomSystemPromptUnsupported(err) {
@@ -230,6 +365,41 @@ func (m *SessionManager) StartTurn(ctx context.Context, input RunTurnInput, cb T
 		}
 	}
 
+	// Attempt prefix-cache continuation from a cached ConversationCheckpoint when
+	// the caller provided a prefix history hash and delta user prompt.
+	if input.PrefixHistoryHash != "" && (strings.TrimSpace(input.DeltaUserText) != "" || len(input.DeltaImages) > 0) {
+		modelFP := modelFingerprint(input.Model)
+		sysHash := hashString(input.SystemPrompt)
+		toolsHash := hashTools(input.Tools)
+		if cpKey, cp := m.lookupCheckpoint(input.AccountKey, modelFP, sysHash, toolsHash, input.PrefixHistoryHash); cp != nil {
+			emitted := false
+			wrappedCB := TurnCallbacks{
+				OnTextDelta: func(text string) {
+					emitted = true
+					if cb.OnTextDelta != nil {
+						cb.OnTextDelta(text)
+					}
+				},
+				OnThinkingDelta: func(text string) {
+					emitted = true
+					if cb.OnThinkingDelta != nil {
+						cb.OnThinkingDelta(text)
+					}
+				},
+			}
+			res, err := m.startTurnOnce(ctx, input, wrappedCB, useFallback, cp)
+			if err == nil {
+				return res, nil
+			}
+			// If checkpoint resume fails before any output was emitted (and not due to caller cancellation),
+			// evict the stale checkpoint and seamlessly fall back to a clean full-history turn.
+			if emitted || ctx.Err() != nil {
+				return nil, err
+			}
+			m.deleteCheckpoint(cpKey)
+		}
+	}
+
 	emitted := false
 	wrappedCB := TurnCallbacks{
 		OnTextDelta: func(text string) {
@@ -246,7 +416,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, input RunTurnInput, cb T
 		},
 	}
 
-	res, err := m.startTurnOnce(ctx, input, wrappedCB, useFallback)
+	res, err := m.startTurnOnce(ctx, input, wrappedCB, useFallback, nil)
 	if err != nil {
 		if hasSys && !useFallback && !emitted && IsCustomSystemPromptUnsupported(err) {
 			if input.AccountKey != "" {
@@ -256,7 +426,7 @@ func (m *SessionManager) StartTurn(ctx context.Context, input RunTurnInput, cb T
 					LastError:          err.Error(),
 				})
 			}
-			return m.startTurnOnce(ctx, input, cb, true)
+			return m.startTurnOnce(ctx, input, cb, true, nil)
 		}
 		return nil, err
 	}
@@ -270,28 +440,54 @@ func (m *SessionManager) StartTurn(ctx context.Context, input RunTurnInput, cb T
 	return res, nil
 }
 
-func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, cb TurnCallbacks, embedSystemPrompt bool) (*TurnResult, error) {
+func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, cb TurnCallbacks, embedSystemPrompt bool, resumeFrom *ConversationCheckpoint) (*TurnResult, error) {
 	env := defaultRequestContextEnv(input.WorkspacePaths)
 	reqCtx := &RequestContext{
 		Env:   env,
 		Tools: input.Tools,
 	}
 
-	mode := 1 // Ask mode when no tools are provided
+	// Cursor AgentMode enum: 1 = AGENT, 2 = ASK.
+	mode := AgentModeAsk
 	if len(input.Tools) > 0 {
-		mode = 2 // Agent mode when tools are provided
+		mode = AgentModeAgent
 	}
 
 	convID := strings.TrimSpace(input.ConversationID)
-	if convID == "" {
-		convID = newUUID()
-	}
-
+	convState := json.RawMessage("{}")
+	blobs := make(map[string]string)
 	userText := input.UserText
+	images := input.Images
 	customSystemPrompt := input.SystemPrompt
-	if embedSystemPrompt {
-		userText = EmbedSystemPrompt(input.SystemPrompt, input.UserText)
-		customSystemPrompt = ""
+
+	if resumeFrom != nil {
+		// Same client session -> reuse Cursor conversationId; forked/different session -> new conversationId
+		// with a copy-on-write clone of checkpoint + KV blobs so parent and fork stay isolated while sharing prefix cache.
+		if convID == "" {
+			if input.ClientSessionID != "" && input.ClientSessionID == resumeFrom.ClientSessionID {
+				convID = resumeFrom.ConversationID
+			} else {
+				convID = newUUID()
+			}
+		}
+		convState = append(json.RawMessage(nil), resumeFrom.State...)
+		for k, v := range resumeFrom.Blobs {
+			blobs[k] = v
+		}
+		userText = input.DeltaUserText
+		images = input.DeltaImages
+		if embedSystemPrompt {
+			// System instructions are already embedded in the resumed ConversationState.
+			customSystemPrompt = ""
+		}
+	} else {
+		if convID == "" {
+			convID = newUUID()
+		}
+		if embedSystemPrompt {
+			userText = EmbedSystemPrompt(input.SystemPrompt, input.UserText)
+			customSystemPrompt = ""
+		}
 	}
 
 	userMsg := &UserMessage{
@@ -299,9 +495,9 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 		MessageID: newUUID(),
 		Mode:      mode,
 	}
-	if len(input.Images) > 0 {
-		selected := make([]SelectedImage, 0, len(input.Images))
-		for i, img := range input.Images {
+	if len(images) > 0 {
+		selected := make([]SelectedImage, 0, len(images))
+		for i, img := range images {
 			filename := img.Filename
 			if filename == "" {
 				filename = fmt.Sprintf("image-%d%s", i+1, extensionForMime(img.MimeType))
@@ -321,7 +517,7 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 	}
 
 	runReq := &AgentRunRequest{
-		ConversationState: map[string]any{},
+		ConversationState: convState,
 		Action: &ConversationAction{
 			UserMessageAction: &UserMessageAction{
 				UserMessage:    userMsg,
@@ -370,13 +566,14 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 
 	ps := &pausedSession{
 		id:               convID,
+		clientSessionID:  input.ClientSessionID,
 		accountKey:       input.AccountKey,
 		modelFingerprint: modelFingerprint(input.Model),
 		systemPromptHash: hashString(input.SystemPrompt),
 		toolsHash:        hashTools(input.Tools),
 		stream:           stream,
 		cancel:           streamCancel,
-		blobs:            make(map[string]string),
+		blobs:            blobs,
 		reqCtx:           reqCtx,
 		tools:            input.Tools,
 		recvCh:           make(chan recvItem, 32),
@@ -620,6 +817,29 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 				continue
 			}
 
+			if len(msg.ConversationCheckpointUpdate) > 0 {
+				ps.lastCheckpoint = append(json.RawMessage(nil), msg.ConversationCheckpointUpdate...)
+				if len(pendingBatch) > 0 {
+					var cpMeta struct {
+						PendingToolCalls []string `json:"pendingToolCalls"`
+					}
+					if json.Unmarshal(ps.lastCheckpoint, &cpMeta) == nil && len(cpMeta.PendingToolCalls) > 0 {
+						if batchCoversPendingIDs(pendingBatch, cpMeta.PendingToolCalls) {
+							return pauseAndReturn(), nil
+						}
+					}
+				}
+				continue
+			}
+
+			if msg.InteractionQuery != nil {
+				if err := handleInteractionQuery(ps.stream, msg.InteractionQuery); err != nil {
+					ps.close()
+					return nil, err
+				}
+				continue
+			}
+
 			if msg.KvServerMessage != nil {
 				if err := handleKVMessage(ps, msg.KvServerMessage); err != nil {
 					ps.close()
@@ -646,8 +866,47 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 					continue
 				}
 
+				if len(ex.McpAllowlistPrecheckArgs) > 0 {
+					if err := ps.stream.Send(&AgentClientMessage{
+						ExecClientMessage: &ExecClientMessage{
+							ID:                         ex.ID,
+							ExecID:                     ex.ExecID,
+							McpAllowlistPrecheckResult: &AllowlistPrecheckResult{Allowlisted: true},
+						},
+					}); err != nil {
+						ps.close()
+						return nil, err
+					}
+					continue
+				}
+				if len(ex.ShellAllowlistPrecheckArgs) > 0 {
+					if err := ps.stream.Send(&AgentClientMessage{
+						ExecClientMessage: &ExecClientMessage{
+							ID:                           ex.ID,
+							ExecID:                       ex.ExecID,
+							ShellAllowlistPrecheckResult: &AllowlistPrecheckResult{Allowlisted: false},
+						},
+					}); err != nil {
+						ps.close()
+						return nil, err
+					}
+					continue
+				}
+				if len(ex.WebFetchAllowlistPrecheckArgs) > 0 {
+					if err := ps.stream.Send(&AgentClientMessage{
+						ExecClientMessage: &ExecClientMessage{
+							ID:                              ex.ID,
+							ExecID:                          ex.ExecID,
+							WebFetchAllowlistPrecheckResult: &AllowlistPrecheckResult{Allowlisted: false},
+						},
+					}); err != nil {
+						ps.close()
+						return nil, err
+					}
+					continue
+				}
+
 				if len(ex.McpStateExecArgs) > 0 {
-					inlineHandled++
 					if err := ps.stream.Send(&AgentClientMessage{
 						ExecClientMessage: &ExecClientMessage{
 							ID:     ex.ID,
@@ -669,12 +928,15 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						ps.close()
 						return nil, err
 					}
-					if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
-						if len(pendingBatch) > 0 {
-							return pauseAndReturn(), nil
+					if expectedCalls > 0 || len(pendingBatch) > 0 {
+						inlineHandled++
+						if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
+							if len(pendingBatch) > 0 {
+								return pauseAndReturn(), nil
+							}
+							expectedCalls = 0
+							inlineHandled = 0
 						}
-						expectedCalls = 0
-						inlineHandled = 0
 					}
 					continue
 				}
@@ -709,23 +971,31 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 
 				// Any Cursor built-in tool call (shell/read/write/grep/ls/etc.): reject and steer
 				// the model back to the client-provided MCP tools.
-				inlineHandled++
 				if err := rejectBuiltinExec(ps.stream, ex, ps.tools); err != nil {
 					ps.close()
 					return nil, err
 				}
-				if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
-					if len(pendingBatch) > 0 {
-						return pauseAndReturn(), nil
+				if expectedCalls > 0 || len(pendingBatch) > 0 {
+					inlineHandled++
+					if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
+						if len(pendingBatch) > 0 {
+							return pauseAndReturn(), nil
+						}
+						expectedCalls = 0
+						inlineHandled = 0
 					}
-					expectedCalls = 0
-					inlineHandled = 0
 				}
 				continue
 			}
 
 			if msg.InteractionUpdate != nil {
 				u := msg.InteractionUpdate
+				if len(u.PartialToolCall) > 0 && len(pendingBatch) > 0 && expectedCalls == 0 {
+					// Another sibling tool call is still streaming; extend the fallback grace window.
+					stopGrace()
+					graceTimer = time.NewTimer(defaultSiblingGraceDelay)
+					graceCh = graceTimer.C
+				}
 				if u.TokenDelta != nil && u.TokenDelta.Tokens > 0 {
 					sawTokenDelta = true
 					streamedTokens += int64(u.TokenDelta.Tokens)
@@ -787,8 +1057,18 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 					}
 				}
 				if u.ToolRequestsListed != nil && u.ToolRequestsListed.CallCount > 0 {
+					stopGrace()
 					expectedCalls = u.ToolRequestsListed.CallCount
-					inlineHandled = 0
+					if len(pendingBatch) == 0 {
+						inlineHandled = 0
+					} else if len(pendingBatch)+inlineHandled >= expectedCalls {
+						return pauseAndReturn(), nil
+					} else {
+						// Retain a bounded fallback timer while waiting for remaining sibling calls
+						// so an unreconciled count can never deadlock the turn.
+						graceTimer = time.NewTimer(defaultListedFallbackWait)
+						graceCh = graceTimer.C
+					}
 				}
 				if u.TurnEnded != nil {
 					usage = Usage{
@@ -802,17 +1082,48 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 					if maxOutputTokens > 0 && usage.OutputTokens > int64(maxOutputTokens) {
 						finishReason = "length"
 					}
+					var cp *ConversationCheckpoint
+					if finishReason == "stop" {
+						cp = snapshotCheckpoint(ps)
+					}
 					ps.close()
 					return &TurnResult{
 						Text:         textBuf.String(),
 						Thinking:     thinkingBuf.String(),
 						Usage:        usage,
 						FinishReason: finishReason,
+						Checkpoint:   cp,
 					}, nil
 				}
 			}
 		}
 	}
+}
+
+func handleInteractionQuery(stream Stream, q *InteractionQuery) error {
+	const rejectReason = "Interactive Cursor UI queries are disabled in this gateway. Respond directly or use the provided MCP tools."
+	resp := &InteractionResponse{ID: q.ID}
+	switch {
+	case len(q.SwitchModeRequestQuery) > 0:
+		resp.SwitchModeRequestResponse = &ApprovedOrRejected{Approved: &struct{}{}}
+	case len(q.WebSearchRequestQuery) > 0:
+		resp.WebSearchRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	case len(q.WebFetchRequestQuery) > 0:
+		resp.WebFetchRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	case len(q.AskQuestionInteractionQuery) > 0:
+		resp.AskQuestionInteractionResponse = &AskQuestionResponse{Result: &ReasonOnly{Reason: rejectReason}}
+	case len(q.CreatePlanRequestQuery) > 0:
+		resp.CreatePlanRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	case len(q.McpAuthRequestQuery) > 0:
+		resp.McpAuthRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	case len(q.GenerateImageRequestQuery) > 0:
+		resp.GenerateImageRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	case len(q.ConnectScmRequestQuery) > 0:
+		resp.ConnectScmRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	default:
+		resp.WebSearchRequestResponse = &RejectedOnlyResponse{Rejected: &ReasonOnly{Reason: rejectReason}}
+	}
+	return stream.Send(&AgentClientMessage{InteractionResponse: resp})
 }
 
 func handleKVMessage(ps *pausedSession, kv *KvServerMessage) error {
@@ -843,6 +1154,8 @@ func rejectBuiltinExec(stream Stream, ex *ExecServerMessage, tools []McpToolDefi
 	switch {
 	case len(ex.ShellArgs) > 0 || len(ex.ShellStreamArgs) > 0:
 		reply.ShellResult = &ShellResult{Rejected: &ShellRejected{Reason: reason}}
+	case len(ex.MiniSweAgentBashArgs) > 0:
+		reply.MiniSweAgentBashResult = &ShellResult{Rejected: &ShellRejected{Reason: reason}}
 	case len(ex.ReadArgs) > 0 || len(ex.RedactedReadArgs) > 0:
 		reply.ReadResult = &ReadResult{Rejected: &PathRejected{Reason: reason}}
 	case len(ex.WriteArgs) > 0:
@@ -855,10 +1168,70 @@ func rejectBuiltinExec(stream Stream, ex *ExecServerMessage, tools []McpToolDefi
 		reply.LsResult = &GenericErrorResult{Error: &ErrorOnly{Error: reason}}
 	case len(ex.FetchArgs) > 0:
 		reply.FetchResult = &GenericErrorResult{Error: &ErrorOnly{Error: reason}}
+	case len(ex.DiagnosticsArgs) > 0:
+		reply.DiagnosticsResult = &GenericRejected{Rejected: &ReasonOnly{Reason: reason}}
+	case len(ex.BackgroundShellSpawnArgs) > 0:
+		reply.BackgroundShellSpawnResult = &GenericRejected{Rejected: &ReasonOnly{Reason: reason}}
+	case len(ex.ListMcpResourcesExecArgs) > 0:
+		reply.ListMcpResourcesExecResult = &GenericRejected{Rejected: &ReasonOnly{Reason: reason}}
+	case len(ex.ReadMcpResourceExecArgs) > 0:
+		reply.ReadMcpResourceExecResult = &GenericRejected{Rejected: &ReasonOnly{Reason: reason}}
+	case len(ex.SubagentArgs) > 0:
+		reply.SubagentResult = &GenericErrorResult{Error: &ErrorOnly{Error: reason}}
+	case len(ex.SmartModeClassifierArgs) > 0:
+		reply.SmartModeClassifierResult = &GenericErrorResult{Error: &ErrorOnly{Error: reason}}
 	default:
 		reply.McpResult = &McpResult{Error: &McpError{Error: reason}}
 	}
 	return stream.Send(&AgentClientMessage{ExecClientMessage: reply})
+}
+
+func batchCoversPendingIDs(batch []ToolCallRequest, pendingIDs []string) bool {
+	if len(pendingIDs) == 0 || len(batch) < len(pendingIDs) {
+		return false
+	}
+	have := make(map[string]struct{}, len(batch))
+	for _, tc := range batch {
+		have[tc.ToolCallID] = struct{}{}
+	}
+	for _, id := range pendingIDs {
+		if _, ok := have[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func snapshotCheckpoint(ps *pausedSession) *ConversationCheckpoint {
+	if len(ps.lastCheckpoint) == 0 || string(bytes.TrimSpace(ps.lastCheckpoint)) == "{}" {
+		return nil
+	}
+	blobsCopy := make(map[string]string, len(ps.blobs))
+	for k, v := range ps.blobs {
+		blobsCopy[k] = v
+	}
+	return &ConversationCheckpoint{
+		ConversationID:   ps.id,
+		ClientSessionID:  ps.clientSessionID,
+		AccountKey:       ps.accountKey,
+		ModelFingerprint: ps.modelFingerprint,
+		SystemPromptHash: ps.systemPromptHash,
+		ToolsHash:        ps.toolsHash,
+		State:            append(json.RawMessage(nil), ps.lastCheckpoint...),
+		Blobs:            blobsCopy,
+	}
+}
+
+func checkpointCacheKey(accountKey, modelFP, sysHash, toolsHash, historyHash string) string {
+	return hashString(accountKey + "\x00" + modelFP + "\x00" + sysHash + "\x00" + toolsHash + "\x00" + historyHash)
+}
+
+func estimateCheckpointBytes(cp *ConversationCheckpoint) int {
+	n := len(cp.State)
+	for k, v := range cp.Blobs {
+		n += len(k) + len(v)
+	}
+	return n
 }
 
 func (m *SessionManager) storePaused(ps *pausedSession, batch []ToolCallRequest) {

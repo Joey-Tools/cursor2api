@@ -67,18 +67,27 @@ type ModelParameterValue struct {
 	Value string `json:"value"`
 }
 
+// Cursor AgentMode enum values (agent.v1.AgentMode).
+const (
+	AgentModeUnspecified = 0
+	AgentModeAgent       = 1
+	AgentModeAsk         = 2
+	AgentModePlan        = 3
+)
+
 // AgentClientMessage is a client-to-server frame on agent.v1.AgentService/Run.
 type AgentClientMessage struct {
-	RunRequest         *AgentRunRequest    `json:"runRequest,omitempty"`
-	ExecClientMessage  *ExecClientMessage  `json:"execClientMessage,omitempty"`
-	KvClientMessage    *KvClientMessage    `json:"kvClientMessage,omitempty"`
-	ConversationAction *ConversationAction `json:"conversationAction,omitempty"`
-	ClientHeartbeat    *struct{}           `json:"clientHeartbeat,omitempty"`
+	RunRequest          *AgentRunRequest     `json:"runRequest,omitempty"`
+	ExecClientMessage   *ExecClientMessage   `json:"execClientMessage,omitempty"`
+	KvClientMessage     *KvClientMessage     `json:"kvClientMessage,omitempty"`
+	ConversationAction  *ConversationAction  `json:"conversationAction,omitempty"`
+	InteractionResponse *InteractionResponse `json:"interactionResponse,omitempty"`
+	ClientHeartbeat     *struct{}            `json:"clientHeartbeat,omitempty"`
 }
 
 // AgentRunRequest initializes a Cursor agent run turn.
 type AgentRunRequest struct {
-	ConversationState          map[string]any      `json:"conversationState"`
+	ConversationState          json.RawMessage     `json:"conversationState"`
 	Action                     *ConversationAction `json:"action,omitempty"`
 	ModelDetails               *ModelDetails       `json:"modelDetails,omitempty"`
 	RequestedModel             *RequestedModel     `json:"requestedModel,omitempty"`
@@ -178,6 +187,46 @@ type AgentServerMessage struct {
 	ExecServerMessage            *ExecServerMessage `json:"execServerMessage,omitempty"`
 	KvServerMessage              *KvServerMessage   `json:"kvServerMessage,omitempty"`
 	ConversationCheckpointUpdate json.RawMessage    `json:"conversationCheckpointUpdate,omitempty"`
+	InteractionQuery             *InteractionQuery  `json:"interactionQuery,omitempty"`
+}
+
+// InteractionQuery asks the client for an interactive approval/decision during a run.
+type InteractionQuery struct {
+	ID                          uint32          `json:"id"`
+	WebSearchRequestQuery       json.RawMessage `json:"webSearchRequestQuery,omitempty"`
+	AskQuestionInteractionQuery json.RawMessage `json:"askQuestionInteractionQuery,omitempty"`
+	SwitchModeRequestQuery      json.RawMessage `json:"switchModeRequestQuery,omitempty"`
+	CreatePlanRequestQuery      json.RawMessage `json:"createPlanRequestQuery,omitempty"`
+	WebFetchRequestQuery        json.RawMessage `json:"webFetchRequestQuery,omitempty"`
+	McpAuthRequestQuery         json.RawMessage `json:"mcpAuthRequestQuery,omitempty"`
+	GenerateImageRequestQuery   json.RawMessage `json:"generateImageRequestQuery,omitempty"`
+	ConnectScmRequestQuery      json.RawMessage `json:"connectScmRequestQuery,omitempty"`
+}
+
+// InteractionResponse replies to an InteractionQuery so the server never stalls waiting for UI input.
+type InteractionResponse struct {
+	ID                             uint32                `json:"id"`
+	WebSearchRequestResponse       *RejectedOnlyResponse `json:"webSearchRequestResponse,omitempty"`
+	AskQuestionInteractionResponse *AskQuestionResponse  `json:"askQuestionInteractionResponse,omitempty"`
+	SwitchModeRequestResponse      *ApprovedOrRejected   `json:"switchModeRequestResponse,omitempty"`
+	CreatePlanRequestResponse      *RejectedOnlyResponse `json:"createPlanRequestResponse,omitempty"`
+	WebFetchRequestResponse        *RejectedOnlyResponse `json:"webFetchRequestResponse,omitempty"`
+	McpAuthRequestResponse         *RejectedOnlyResponse `json:"mcpAuthRequestResponse,omitempty"`
+	GenerateImageRequestResponse   *RejectedOnlyResponse `json:"generateImageRequestResponse,omitempty"`
+	ConnectScmRequestResponse      *RejectedOnlyResponse `json:"connectScmRequestResponse,omitempty"`
+}
+
+type ApprovedOrRejected struct {
+	Approved *struct{}   `json:"approved,omitempty"`
+	Rejected *ReasonOnly `json:"rejected,omitempty"`
+}
+
+type RejectedOnlyResponse struct {
+	Rejected *ReasonOnly `json:"rejected,omitempty"`
+}
+
+type AskQuestionResponse struct {
+	Result *ReasonOnly `json:"result,omitempty"`
 }
 
 // InteractionUpdate carries streaming text, thinking, tool lifecycle, and usage updates.
@@ -228,24 +277,30 @@ type TurnEndedUpdate struct {
 
 // ExecServerMessage is a server request asking the client to execute a tool or supply context.
 type ExecServerMessage struct {
-	ID                       uint32          `json:"id"`
-	ExecID                   string          `json:"execId,omitempty"`
-	RequestContextArgs       json.RawMessage `json:"requestContextArgs,omitempty"`
-	McpStateExecArgs         json.RawMessage `json:"mcpStateExecArgs,omitempty"`
-	McpArgs                  *McpArgs        `json:"mcpArgs,omitempty"`
-	ShellArgs                json.RawMessage `json:"shellArgs,omitempty"`
-	ShellStreamArgs          json.RawMessage `json:"shellStreamArgs,omitempty"`
-	ReadArgs                 json.RawMessage `json:"readArgs,omitempty"`
-	RedactedReadArgs         json.RawMessage `json:"redactedReadArgs,omitempty"`
-	WriteArgs                json.RawMessage `json:"writeArgs,omitempty"`
-	DeleteArgs               json.RawMessage `json:"deleteArgs,omitempty"`
-	GrepArgs                 json.RawMessage `json:"grepArgs,omitempty"`
-	LsArgs                   json.RawMessage `json:"lsArgs,omitempty"`
-	FetchArgs                json.RawMessage `json:"fetchArgs,omitempty"`
-	DiagnosticsArgs          json.RawMessage `json:"diagnosticsArgs,omitempty"`
-	BackgroundShellSpawnArgs json.RawMessage `json:"backgroundShellSpawnArgs,omitempty"`
-	ListMcpResourcesExecArgs json.RawMessage `json:"listMcpResourcesExecArgs,omitempty"`
-	ReadMcpResourceExecArgs  json.RawMessage `json:"readMcpResourceExecArgs,omitempty"`
+	ID                            uint32          `json:"id"`
+	ExecID                        string          `json:"execId,omitempty"`
+	RequestContextArgs            json.RawMessage `json:"requestContextArgs,omitempty"`
+	McpStateExecArgs              json.RawMessage `json:"mcpStateExecArgs,omitempty"`
+	McpArgs                       *McpArgs        `json:"mcpArgs,omitempty"`
+	McpAllowlistPrecheckArgs      json.RawMessage `json:"mcpAllowlistPrecheckArgs,omitempty"`
+	ShellAllowlistPrecheckArgs    json.RawMessage `json:"shellAllowlistPrecheckArgs,omitempty"`
+	WebFetchAllowlistPrecheckArgs json.RawMessage `json:"webFetchAllowlistPrecheckArgs,omitempty"`
+	ShellArgs                     json.RawMessage `json:"shellArgs,omitempty"`
+	ShellStreamArgs               json.RawMessage `json:"shellStreamArgs,omitempty"`
+	MiniSweAgentBashArgs          json.RawMessage `json:"miniSweAgentBashArgs,omitempty"`
+	ReadArgs                      json.RawMessage `json:"readArgs,omitempty"`
+	RedactedReadArgs              json.RawMessage `json:"redactedReadArgs,omitempty"`
+	WriteArgs                     json.RawMessage `json:"writeArgs,omitempty"`
+	DeleteArgs                    json.RawMessage `json:"deleteArgs,omitempty"`
+	GrepArgs                      json.RawMessage `json:"grepArgs,omitempty"`
+	LsArgs                        json.RawMessage `json:"lsArgs,omitempty"`
+	FetchArgs                     json.RawMessage `json:"fetchArgs,omitempty"`
+	DiagnosticsArgs               json.RawMessage `json:"diagnosticsArgs,omitempty"`
+	BackgroundShellSpawnArgs      json.RawMessage `json:"backgroundShellSpawnArgs,omitempty"`
+	ListMcpResourcesExecArgs      json.RawMessage `json:"listMcpResourcesExecArgs,omitempty"`
+	ReadMcpResourceExecArgs       json.RawMessage `json:"readMcpResourceExecArgs,omitempty"`
+	SubagentArgs                  json.RawMessage `json:"subagentArgs,omitempty"`
+	SmartModeClassifierArgs       json.RawMessage `json:"smartModeClassifierArgs,omitempty"`
 }
 
 // McpArgs holds the structured invocation of a registered MCP tool.
@@ -260,18 +315,32 @@ type McpArgs struct {
 
 // ExecClientMessage replies to an ExecServerMessage.
 type ExecClientMessage struct {
-	ID                   uint32                `json:"id"`
-	ExecID               string                `json:"execId,omitempty"`
-	RequestContextResult *RequestContextResult `json:"requestContextResult,omitempty"`
-	McpStateExecResult   *McpStateExecResult   `json:"mcpStateExecResult,omitempty"`
-	McpResult            *McpResult            `json:"mcpResult,omitempty"`
-	ShellResult          *ShellResult          `json:"shellResult,omitempty"`
-	ReadResult           *ReadResult           `json:"readResult,omitempty"`
-	WriteResult          *WriteResult          `json:"writeResult,omitempty"`
-	DeleteResult         *GenericRejected      `json:"deleteResult,omitempty"`
-	GrepResult           *GenericErrorResult   `json:"grepResult,omitempty"`
-	LsResult             *GenericErrorResult   `json:"lsResult,omitempty"`
-	FetchResult          *GenericErrorResult   `json:"fetchResult,omitempty"`
+	ID                              uint32                   `json:"id"`
+	ExecID                          string                   `json:"execId,omitempty"`
+	RequestContextResult            *RequestContextResult    `json:"requestContextResult,omitempty"`
+	McpStateExecResult              *McpStateExecResult      `json:"mcpStateExecResult,omitempty"`
+	McpResult                       *McpResult               `json:"mcpResult,omitempty"`
+	McpAllowlistPrecheckResult      *AllowlistPrecheckResult `json:"mcpAllowlistPrecheckResult,omitempty"`
+	ShellAllowlistPrecheckResult    *AllowlistPrecheckResult `json:"shellAllowlistPrecheckResult,omitempty"`
+	WebFetchAllowlistPrecheckResult *AllowlistPrecheckResult `json:"webFetchAllowlistPrecheckResult,omitempty"`
+	ShellResult                     *ShellResult             `json:"shellResult,omitempty"`
+	MiniSweAgentBashResult          *ShellResult             `json:"miniSweAgentBashResult,omitempty"`
+	ReadResult                      *ReadResult              `json:"readResult,omitempty"`
+	WriteResult                     *WriteResult             `json:"writeResult,omitempty"`
+	DeleteResult                    *GenericRejected         `json:"deleteResult,omitempty"`
+	GrepResult                      *GenericErrorResult      `json:"grepResult,omitempty"`
+	LsResult                        *GenericErrorResult      `json:"lsResult,omitempty"`
+	FetchResult                     *GenericErrorResult      `json:"fetchResult,omitempty"`
+	DiagnosticsResult               *GenericRejected         `json:"diagnosticsResult,omitempty"`
+	BackgroundShellSpawnResult      *GenericRejected         `json:"backgroundShellSpawnResult,omitempty"`
+	ListMcpResourcesExecResult      *GenericRejected         `json:"listMcpResourcesExecResult,omitempty"`
+	ReadMcpResourceExecResult       *GenericRejected         `json:"readMcpResourceExecResult,omitempty"`
+	SubagentResult                  *GenericErrorResult      `json:"subagentResult,omitempty"`
+	SmartModeClassifierResult       *GenericErrorResult      `json:"smartModeClassifierResult,omitempty"`
+}
+
+type AllowlistPrecheckResult struct {
+	Allowlisted bool `json:"allowlisted"`
 }
 
 type RequestContextResult struct {

@@ -2,8 +2,10 @@ package openai
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -534,13 +536,120 @@ func ConvertToolCalls(calls []cursor.ToolCallRequest, includeIndex bool) []ToolC
 	return out
 }
 
+// SplitDeltaForCheckpoint inspects an OpenAI message history to see if it ends with
+// one or more new user messages following a completed assistant message.
+// If so, it returns the canonical hash of the non-system prefix up through that assistant
+// message plus the delta user text/images to send when resuming a cached Cursor checkpoint.
+func SplitDeltaForCheckpoint(messages []ChatMessage) (prefixHash string, deltaText string, deltaImages []cursor.ImageAttachment, ok bool) {
+	var conv []ChatMessage
+	for _, m := range messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" || role == "developer" {
+			continue
+		}
+		conv = append(conv, m)
+	}
+	if len(conv) < 2 {
+		return "", "", nil, false
+	}
+
+	// Trailing messages must all be user messages (not tool results).
+	tailStart := len(conv)
+	for tailStart > 0 && strings.EqualFold(strings.TrimSpace(conv[tailStart-1].Role), "user") {
+		tailStart--
+	}
+	if tailStart == len(conv) || tailStart == 0 {
+		return "", "", nil, false
+	}
+	// The message immediately preceding the new user turn must be a completed assistant text turn.
+	prev := conv[tailStart-1]
+	if !strings.EqualFold(strings.TrimSpace(prev.Role), "assistant") || len(prev.ToolCalls) > 0 {
+		return "", "", nil, false
+	}
+
+	var b strings.Builder
+	for i := tailStart; i < len(conv); i++ {
+		txt, imgs, err := ExtractMessageContent(conv[i].Content)
+		if err != nil {
+			return "", "", nil, false
+		}
+		if len(deltaImages)+len(imgs) > maxImagesPerRequest {
+			return "", "", nil, false
+		}
+		if b.Len() > 0 && txt != "" {
+			b.WriteString("\n\n")
+		}
+		b.WriteString(txt)
+		deltaImages = append(deltaImages, imgs...)
+	}
+	if strings.TrimSpace(b.String()) == "" && len(deltaImages) == 0 {
+		return "", "", nil, false
+	}
+	return HashConversationHistory(conv[:tailStart], ""), b.String(), deltaImages, true
+}
+
+// HashConversationHistory returns a deterministic SHA-256 digest of the non-system
+// conversation messages plus an optional newly completed assistant text reply.
+func HashConversationHistory(messages []ChatMessage, appendedAssistantText string) string {
+	h := sha256.New()
+	writeMsg := func(role, text, toolCallID string, toolCalls []ToolCall, imgHashes []string) {
+		h.Write([]byte(role))
+		h.Write([]byte{0})
+		h.Write([]byte(toolCallID))
+		h.Write([]byte{0})
+		h.Write([]byte(text))
+		h.Write([]byte{0})
+		for _, tc := range toolCalls {
+			h.Write([]byte(tc.ID))
+			h.Write([]byte{1})
+			h.Write([]byte(tc.Function.Name))
+			h.Write([]byte{1})
+			h.Write([]byte(tc.Function.Arguments))
+			h.Write([]byte{0})
+		}
+		for _, ih := range imgHashes {
+			h.Write([]byte("img:"))
+			h.Write([]byte(ih))
+			h.Write([]byte{0})
+		}
+		h.Write([]byte{2})
+	}
+
+	for _, m := range messages {
+		role := strings.ToLower(strings.TrimSpace(m.Role))
+		if role == "system" || role == "developer" {
+			continue
+		}
+		txt, imgs, err := ExtractMessageContent(m.Content)
+		if err != nil {
+			txt = strings.TrimSpace(string(m.Content))
+		}
+		var imgHashes []string
+		for _, img := range imgs {
+			sum := sha256.Sum256([]byte(img.MimeType + ":" + img.DataBase64))
+			imgHashes = append(imgHashes, hex.EncodeToString(sum[:]))
+		}
+		writeMsg(role, txt, m.ToolCallID, m.ToolCalls, imgHashes)
+	}
+	if appendedAssistantText != "" {
+		writeMsg("assistant", appendedAssistantText, "", nil, nil)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func convertUsage(u cursor.Usage) *Usage {
 	if u.InputTokens == 0 && u.OutputTokens == 0 {
 		return nil
 	}
-	return &Usage{
+	out := &Usage{
 		PromptTokens:     u.InputTokens,
 		CompletionTokens: u.OutputTokens,
 		TotalTokens:      u.InputTokens + u.OutputTokens,
 	}
+	if u.CacheReadTokens > 0 {
+		out.PromptTokensDetails = &PromptTokensDetails{
+			CachedTokens: u.CacheReadTokens,
+		}
+	}
+	return out
 }
