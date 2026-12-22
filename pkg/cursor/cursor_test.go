@@ -1,0 +1,809 @@
+package cursor
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+)
+
+func makeTestJWT(exp time.Time, sub string) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"sub":%q,"exp":%d}`, sub, exp.Unix())))
+	return header + "." + payload + ".sig"
+}
+
+func TestConnectFrameRoundTripAndGzip(t *testing.T) {
+	var buf bytes.Buffer
+	payload := []byte(`{"hello":"neon"}`)
+	if err := WriteConnectFrame(&buf, 0, payload); err != nil {
+		t.Fatalf("WriteConnectFrame: %v", err)
+	}
+	flags, got, err := ReadConnectFrame(&buf)
+	if err != nil {
+		t.Fatalf("ReadConnectFrame: %v", err)
+	}
+	if flags != 0 || !bytes.Equal(got, payload) {
+		t.Fatalf("got flags=%d payload=%q, want 0 %q", flags, got, payload)
+	}
+
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	_, _ = zw.Write(payload)
+	_ = zw.Close()
+
+	var gzFrame bytes.Buffer
+	if err := WriteConnectFrame(&gzFrame, connectFlagCompressed, gz.Bytes()); err != nil {
+		t.Fatalf("WriteConnectFrame gzip: %v", err)
+	}
+	flags, got, err = ReadConnectFrame(&gzFrame)
+	if err != nil {
+		t.Fatalf("ReadConnectFrame gzip: %v", err)
+	}
+	if flags != connectFlagCompressed || !bytes.Equal(got, payload) {
+		t.Fatalf("gzip got flags=%d payload=%q", flags, got)
+	}
+}
+
+func TestFlexInt64Unmarshal(t *testing.T) {
+	var u TurnEndedUpdate
+	raw := `{"inputTokens":"13387","outputTokens":42,"cacheReadTokens":"0"}`
+	if err := json.Unmarshal([]byte(raw), &u); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if u.InputTokens != 13387 || u.OutputTokens != 42 || u.CacheReadTokens != 0 {
+		t.Fatalf("unexpected usage: %+v", u)
+	}
+}
+
+func TestTokenProviderReloadAndRefresh(t *testing.T) {
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	expiredJWT := makeTestJWT(now.Add(1*time.Minute), "user-1")
+	freshJWT := makeTestJWT(now.Add(2*time.Hour), "user-1")
+
+	refreshedCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/token" {
+			http.NotFound(w, r)
+			return
+		}
+		refreshedCalls++
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"access_token":  freshJWT,
+			"refresh_token": "rt-new",
+		})
+	}))
+	defer srv.Close()
+
+	authPath := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(authPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"rt-old"}`, expiredJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tp := NewTokenProvider(AuthConfig{
+		AuthFile:   authPath,
+		Endpoint:   srv.URL,
+		HTTPClient: srv.Client(),
+		Now:        func() time.Time { return now },
+	})
+	tok, err := tp.AccessToken(context.Background())
+	if err != nil {
+		t.Fatalf("AccessToken: %v", err)
+	}
+	if tok != freshJWT || refreshedCalls != 1 {
+		t.Fatalf("got tok match=%v calls=%d, want true 1", tok == freshJWT, refreshedCalls)
+	}
+
+	// Status() and AccountKey() must NOT overwrite newer in-memory refreshed credentials
+	// with the older token still sitting in auth.json when PersistRefresh is false.
+	st := tp.Status(context.Background())
+	if st.Expired || !st.ExpiresAt.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("Status overwrote refreshed token: %+v", st)
+	}
+	tok2, err := tp.AccessToken(context.Background())
+	if err != nil || tok2 != freshJWT || refreshedCalls != 1 {
+		t.Fatalf("expected cached fresh token without re-refresh, got match=%v calls=%d err=%v", tok2 == freshJWT, refreshedCalls, err)
+	}
+
+	// Replacing auth.json with a different account whose token expires earlier
+	// must still adopt the new account immediately.
+	acctBJWT := makeTestJWT(now.Add(1*time.Hour), "user-2")
+	if err := os.WriteFile(authPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"rt-b"}`, acctBJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stB := tp.Status(context.Background())
+	if stB.Subject != "user-2" || !stB.ExpiresAt.Equal(now.Add(1*time.Hour)) {
+		t.Fatalf("Status did not adopt switched account B: %+v", stB)
+	}
+}
+
+func TestRunStreamDetectsTruncatedResponse(t *testing.T) {
+	var body bytes.Buffer
+	_ = WriteConnectFrame(&body, 0, []byte(`{"interactionUpdate":{"textDelta":{"text":"partial"}}}`))
+	// Intentionally omit Connect end-stream frame (flags=2).
+	rs := &RunStream{
+		cancel: func() {},
+		pw:     func() *io.PipeWriter { _, w := io.Pipe(); return w }(),
+		body:   io.NopCloser(&body),
+	}
+	msg, err := rs.Recv()
+	if err != nil || msg.InteractionUpdate == nil || msg.InteractionUpdate.TextDelta.Text != "partial" {
+		t.Fatalf("first frame got msg=%+v err=%v", msg, err)
+	}
+	_, err = rs.Recv()
+	if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on truncated stream, got %v", err)
+	}
+}
+
+func TestContinueWithToolResultsHonorsCallerCancelAndUnblocksPump(t *testing.T) {
+	sendBlocked := make(chan struct{})
+	streamClosed := make(chan struct{})
+	var closeOnce sync.Once
+
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(func(msg *AgentClientMessage, _ chan recvItem) {
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpResult != nil {
+					close(sendBlocked)
+					<-streamClosed
+				}
+			})
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "e1",
+					McpArgs: &McpArgs{
+						Name:       "copilot-t1",
+						ToolName:   "t1",
+						ToolCallID: "call_cancel_1",
+						Args:       json.RawMessage(`{}`),
+					},
+				},
+			}}
+			return &cancelObservingStream{mockStream: ms, onClose: func() { closeOnce.Do(func() { close(streamClosed) }) }}, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res1, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "run",
+		Tools:    []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
+	}, TurnCallbacks{})
+	if err != nil || len(res1.ToolCalls) != 1 {
+		t.Fatalf("StartTurn: res=%+v err=%v", res1, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, matched, err := sm.ContinueWithToolResults(ctx, ContinueInput{
+		ModelID: "gemini-4-neon-high",
+		Tools:   []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
+		Results: []ToolResult{{ToolCallID: "call_cancel_1", Content: "big output"}},
+	}, TurnCallbacks{})
+	if !matched || err == nil {
+		t.Fatalf("expected cancelled continuation error, got matched=%v err=%v", matched, err)
+	}
+	select {
+	case <-sendBlocked:
+	default:
+		t.Fatal("expected blocked Send path to execute")
+	}
+}
+
+type cancelObservingStream struct {
+	*mockStream
+	onClose func()
+}
+
+func (c *cancelObservingStream) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.mockStream.Close()
+}
+
+func TestRunStreamCloseUnblocksBlockedSend(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	cancelled := false
+	rs := &RunStream{
+		cancel: func() { cancelled = true },
+		pw:     pw,
+		body:   io.NopCloser(bytes.NewReader(nil)),
+	}
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		// Unread pipe causes Send() to block inside pw.Write while holding writeMu.
+		sendErrCh <- rs.Send(&AgentClientMessage{ClientHeartbeat: &struct{}{}})
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		_ = rs.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close() deadlocked while Send() was blocked on pipe write")
+	}
+	select {
+	case err := <-sendErrCh:
+		if err == nil {
+			t.Fatal("expected blocked Send() to fail after Close()")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked Send() did not unblock after Close()")
+	}
+	if !cancelled {
+		t.Fatal("expected stream cancel to run")
+	}
+}
+
+func TestAbandonedPausedSessionExpiresWithoutTraffic(t *testing.T) {
+	closedCh := make(chan struct{})
+	var closeOnce sync.Once
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "e-exp",
+					McpArgs: &McpArgs{
+						Name:       "copilot-t1",
+						ToolName:   "t1",
+						ToolCallID: "call_abandon_1",
+						Args:       json.RawMessage(`{}`),
+					},
+				},
+			}}
+			return &cancelObservingStream{mockStream: ms, onClose: func() { closeOnce.Do(func() { close(closedCh) }) }}, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, 40*time.Millisecond)
+	defer sm.Close()
+
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "run",
+		Tools:    []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
+	}, TurnCallbacks{})
+	if err != nil || len(res.ToolCalls) != 1 {
+		t.Fatalf("StartTurn: res=%+v err=%v", res, err)
+	}
+
+	// Do NOT issue any further requests; timer must close the abandoned stream automatically.
+	select {
+	case <-closedCh:
+	case <-time.After(time.Second):
+		t.Fatal("abandoned paused stream did not expire automatically")
+	}
+}
+
+func TestOpenRunStreamPreservesEarlyHTTPErrorOnLargeUpload(t *testing.T) {
+	// Return HTTP 429 immediately without draining the large request body.
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"resource_exhausted","message":"quota exceeded"}`))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	tp := NewTokenProvider(AuthConfig{
+		APIKey:   "test-key",
+		Endpoint: srv.URL,
+	})
+	client := NewClient(ClientConfig{
+		Endpoint:   srv.URL,
+		HTTPClient: srv.Client(),
+		Tokens:     tp,
+	})
+
+	largeText := string(bytes.Repeat([]byte("a"), 2<<20))
+	_, err := client.OpenRunStream(context.Background(), &AgentClientMessage{
+		RunRequest: &AgentRunRequest{
+			ConversationState: map[string]any{},
+			Action: &ConversationAction{
+				UserMessageAction: &UserMessageAction{
+					UserMessage: &UserMessage{Text: largeText, MessageID: "m1", Mode: 1},
+				},
+			},
+		},
+	})
+	var ce *ConnectError
+	if !errors.As(err, &ce) || ce.Code != "resource_exhausted" {
+		t.Fatalf("expected ConnectError resource_exhausted, got %v", err)
+	}
+}
+
+func TestMaxOutputTokensChunkInvariance(t *testing.T) {
+	runChunks := func(chunks []string) *TurnResult {
+		opener := mockOpener{
+			open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+				ms := newMockStream(nil)
+				for _, ch := range chunks {
+					ms.inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TextDelta: &TextDeltaUpdate{Text: ch},
+						},
+					}}
+				}
+				ms.inCh <- recvItem{msg: &AgentServerMessage{
+					InteractionUpdate: &InteractionUpdate{
+						TurnEnded: &TurnEndedUpdate{InputTokens: 5, OutputTokens: 2},
+					},
+				}}
+				return ms, nil
+			},
+		}
+		sm := NewSessionManager(opener, time.Minute)
+		defer sm.Close()
+		res, err := sm.StartTurn(context.Background(), RunTurnInput{
+			Model:           UsableModel{ModelID: "gemini-4-neon-high"},
+			UserText:        "go",
+			MaxOutputTokens: 2,
+		}, TurnCallbacks{})
+		if err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		return res
+	}
+
+	single := runChunks([]string{"aaaaaaaaXXXX"})
+	charByChar := runChunks([]string{"a", "a", "a", "a", "a", "a", "a", "a", "X", "X"})
+	if single.Text != "aaaaaaaa" || charByChar.Text != "aaaaaaaa" {
+		t.Fatalf("chunk-dependent truncation: single=%q charByChar=%q", single.Text, charByChar.Text)
+	}
+	if single.FinishReason != "length" || charByChar.FinishReason != "length" {
+		t.Fatalf("expected length finish reason: single=%q charByChar=%q", single.FinishReason, charByChar.FinishReason)
+	}
+}
+
+func TestFileCapabilityStoreReloadsExternalChanges(t *testing.T) {
+	capPath := filepath.Join(t.TempDir(), "capabilities.json")
+	daemonStore, err := NewFileCapabilityStore(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := "auth0|user_1@https://api2.cursor.sh"
+	if err := daemonStore.Set(acct, AccountCapabilities{CustomSystemPrompt: CapabilityFallback}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a separate CLI process running `capability reprobe` or `reset`.
+	cliStore, err := NewFileCapabilityStore(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliStore.Set(acct, AccountCapabilities{CustomSystemPrompt: CapabilitySupported}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := daemonStore.Get(acct)
+	if !ok || got.CustomSystemPrompt != CapabilitySupported {
+		t.Fatalf("daemon store did not reload external CLI update: ok=%v got=%+v", ok, got)
+	}
+
+	// External CLI delete must also be reflected and not clobbered by another account write.
+	if err := cliStore.Delete(acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := daemonStore.Get(acct); ok {
+		t.Fatalf("daemon store still returned deleted account capability")
+	}
+}
+
+func TestStartTurnHonorsCallerCancelDuringStreamEstablish(t *testing.T) {
+	opener := mockOpener{
+		open: func(ctx context.Context, _ *AgentClientMessage) (Stream, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, err := sm.StartTurn(ctx, RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "hello",
+	}, TurnCallbacks{})
+	if err == nil {
+		t.Fatal("expected cancellation error while OpenRunStream stalled")
+	}
+}
+
+func TestSessionManagerPreservesBigIntPrecisionAndEOFPendingToolCalls(t *testing.T) {
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			// Emit an MCP tool call with a 64-bit integer > 2^53 and NO ToolRequestsListed,
+			// then immediately close with EOF before the sibling grace timer fires.
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     9,
+					ExecID: "exec-big",
+					McpArgs: &McpArgs{
+						Name:       "copilot-lookup",
+						ToolName:   "lookup",
+						ToolCallID: "call_big_1",
+						Args:       json.RawMessage(`{ "record_id": 9007199254740993 }`),
+					},
+				},
+			}}
+			ms.inCh <- recvItem{err: io.EOF}
+			return ms, nil
+		},
+	}
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "lookup",
+		Tools:    []McpToolDefinition{{Name: "copilot-lookup", ProviderIdentifier: "copilot", ToolName: "lookup"}},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if res.FinishReason != "tool_calls" || len(res.ToolCalls) != 1 {
+		t.Fatalf("expected pending tool call preserved on EOF, got %+v", res)
+	}
+	if res.ToolCalls[0].ArgumentsJSON != `{"record_id":9007199254740993}` {
+		t.Fatalf("big integer precision lost: got %q", res.ToolCalls[0].ArgumentsJSON)
+	}
+}
+
+func TestModelCatalogAliasResolution(t *testing.T) {
+	cat := NewModelCatalog(func(context.Context) ([]UsableModel, error) {
+		return []UsableModel{
+			{
+				ModelID:        "gemini-4-neon-high",
+				DisplayModelID: "gemini-4-neon-high",
+				DisplayName:    "Gemini Neon High",
+				Aliases:        []string{"gemini-4-neon"},
+			},
+			{
+				ModelID:        "gemini-4-neon-xhigh",
+				DisplayModelID: "gemini-4-neon-xhigh",
+				DisplayName:    "Gemini Neon Extra High",
+			},
+		}, nil
+	}, time.Minute)
+
+	m := cat.Resolve(context.Background(), "gemini-4-neon", "")
+	if m.ModelID != "gemini-4-neon-high" {
+		t.Fatalf("got %q, want gemini-4-neon-high", m.ModelID)
+	}
+	m2 := cat.Resolve(context.Background(), "google/gemini-4-neon", "")
+	if m2.ModelID != "gemini-4-neon-high" {
+		t.Fatalf("prefixed got %q, want gemini-4-neon-high", m2.ModelID)
+	}
+	m3 := cat.ResolveWithEffort(context.Background(), "gemini-4-neon", "", "xhigh")
+	if m3.ModelID != "gemini-4-neon-xhigh" {
+		t.Fatalf("effort got %q, want gemini-4-neon-xhigh", m3.ModelID)
+	}
+}
+
+func TestPerAccountCustomSystemPromptFallbackAndManualReprobeUpgrade(t *testing.T) {
+	capPath := filepath.Join(t.TempDir(), "capabilities.json")
+	store, err := NewFileCapabilityStore(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allowNativeSys := false
+	var observedNativeSys []bool
+
+	opener := mockOpener{
+		open: func(_ context.Context, initial *AgentClientMessage) (Stream, error) {
+			hasNative := initial.RunRequest != nil && initial.RunRequest.CustomSystemPrompt != ""
+			observedNativeSys = append(observedNativeSys, hasNative)
+
+			ms := newMockStream(nil)
+			if hasNative && !allowNativeSys {
+				ms.inCh <- recvItem{err: &ConnectError{
+					Code:    "invalid_argument",
+					Message: "Custom system prompt is not enabled for this account.",
+				}}
+				return ms, nil
+			}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TextDelta: &TextDeltaUpdate{Text: "OK"},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TurnEnded: &TurnEndedUpdate{InputTokens: 10, OutputTokens: 2},
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute, store)
+	defer sm.Close()
+
+	acct := "auth0|user_test@https://api2.cursor.sh"
+	model := UsableModel{ModelID: "gemini-4-neon-high"}
+
+	// Call 1: unknown account tries native customSystemPrompt first, gets rejected,
+	// records fallback to disk, and seamlessly retries with embedded system prompt.
+	res1, err := sm.StartTurn(context.Background(), RunTurnInput{
+		AccountKey:   acct,
+		Model:        model,
+		SystemPrompt: "Be helpful.",
+		UserText:     "Hi",
+	}, TurnCallbacks{})
+	if err != nil || res1.Text != "OK" {
+		t.Fatalf("call 1 failed: res=%+v err=%v", res1, err)
+	}
+	if len(observedNativeSys) != 2 || !observedNativeSys[0] || observedNativeSys[1] {
+		t.Fatalf("expected [true, false] attempts on call 1, got %v", observedNativeSys)
+	}
+
+	// Reload store from disk to verify persistence across restarts.
+	reloaded, err := NewFileCapabilityStore(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps, ok := reloaded.Get(acct)
+	if !ok || caps.CustomSystemPrompt != CapabilityFallback {
+		t.Fatalf("expected persisted fallback, got ok=%v caps=%+v", ok, caps)
+	}
+
+	// Call 2: uses persisted fallback directly without wasting a native attempt.
+	sm2 := NewSessionManager(opener, time.Minute, reloaded)
+	defer sm2.Close()
+	observedNativeSys = nil
+	res2, err := sm2.StartTurn(context.Background(), RunTurnInput{
+		AccountKey:   acct,
+		Model:        model,
+		SystemPrompt: "Be helpful.",
+		UserText:     "Hi again",
+	}, TurnCallbacks{})
+	if err != nil || res2.Text != "OK" {
+		t.Fatalf("call 2 failed: res=%+v err=%v", res2, err)
+	}
+	if len(observedNativeSys) != 1 || observedNativeSys[0] {
+		t.Fatalf("expected single [false] attempt when fallback cached, got %v", observedNativeSys)
+	}
+
+	// Account later gains native customSystemPrompt; manual reprobe upgrades it back to supported.
+	allowNativeSys = true
+	observedNativeSys = nil
+	upgraded, err := sm2.ProbeCustomSystemPrompt(context.Background(), acct, model)
+	if err != nil || upgraded.CustomSystemPrompt != CapabilitySupported {
+		t.Fatalf("expected reprobe upgrade to supported, got caps=%+v err=%v", upgraded, err)
+	}
+
+	// Call 3: now uses native customSystemPrompt directly.
+	observedNativeSys = nil
+	res3, err := sm2.StartTurn(context.Background(), RunTurnInput{
+		AccountKey:   acct,
+		Model:        model,
+		SystemPrompt: "Be helpful.",
+		UserText:     "Hi upgraded",
+	}, TurnCallbacks{})
+	if err != nil || res3.Text != "OK" {
+		t.Fatalf("call 3 failed: res=%+v err=%v", res3, err)
+	}
+	if len(observedNativeSys) != 1 || !observedNativeSys[0] {
+		t.Fatalf("expected single [true] attempt after upgrade, got %v", observedNativeSys)
+	}
+}
+
+type mockStream struct {
+	mu     sync.Mutex
+	sent   []*AgentClientMessage
+	inCh   chan recvItem
+	onSend func(*AgentClientMessage, chan recvItem)
+	closed bool
+}
+
+func newMockStream(onSend func(*AgentClientMessage, chan recvItem)) *mockStream {
+	return &mockStream{
+		inCh:   make(chan recvItem, 32),
+		onSend: onSend,
+	}
+}
+
+func (s *mockStream) Send(msg *AgentClientMessage) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	s.sent = append(s.sent, msg)
+	s.mu.Unlock()
+	if s.onSend != nil {
+		s.onSend(msg, s.inCh)
+	}
+	return nil
+}
+
+func (s *mockStream) Recv() (*AgentServerMessage, error) {
+	item, ok := <-s.inCh
+	if !ok {
+		return nil, io.EOF
+	}
+	return item.msg, item.err
+}
+
+func (s *mockStream) CloseSend() error { return nil }
+func (s *mockStream) Close() error {
+	s.mu.Lock()
+	if !s.closed {
+		s.closed = true
+		close(s.inCh)
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+type mockOpener struct {
+	open func(ctx context.Context, initial *AgentClientMessage) (Stream, error)
+}
+
+func (o mockOpener) OpenRunStream(ctx context.Context, initial *AgentClientMessage) (Stream, error) {
+	return o.open(ctx, initial)
+}
+
+func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
+	var stream *mockStream
+	opener := mockOpener{
+		open: func(_ context.Context, initial *AgentClientMessage) (Stream, error) {
+			stream = newMockStream(func(msg *AgentClientMessage, inCh chan recvItem) {
+				if msg.KvClientMessage != nil {
+					return
+				}
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpStateExecResult != nil {
+					// After receiving MCP tool list, emit one built-in shell rejection test AND one real MCP tool call.
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:        2,
+							ExecID:    "exec-shell",
+							ShellArgs: json.RawMessage(`{"command":"ls"}`),
+						},
+					}}
+					return
+				}
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.ShellResult != nil {
+					// After built-in rejection, emit the real MCP tool call.
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:     3,
+							ExecID: "exec-mcp-1",
+							McpArgs: &McpArgs{
+								Name:       "copilot-get_weather",
+								ToolName:   "get_weather",
+								ToolCallID: "call_weather_1",
+								Args:       json.RawMessage(`{"city":"Tokyo"}`),
+							},
+						},
+					}}
+					return
+				}
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpResult != nil {
+					// Final model reply after tool result continuation!
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TextDelta: &TextDeltaUpdate{Text: "Tokyo is 22C and sunny."},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TurnEnded: &TurnEndedUpdate{InputTokens: 100, OutputTokens: 12},
+						},
+					}}
+				}
+			})
+
+			// Kick off server frames: KV set + MCP state discovery.
+			stream.inCh <- recvItem{msg: &AgentServerMessage{
+				KvServerMessage: &KvServerMessage{
+					ID:          1,
+					SetBlobArgs: &SetBlobArgs{BlobID: "b1", BlobData: "ZGF0YQ=="},
+				},
+			}}
+			stream.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			stream.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:               1,
+					ExecID:           "exec-mcp-state",
+					McpStateExecArgs: json.RawMessage(`{}`),
+				},
+			}}
+			return stream, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res1, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "Weather in Tokyo?",
+		Tools: []McpToolDefinition{
+			{Name: "copilot-get_weather", ProviderIdentifier: "copilot", ToolName: "get_weather"},
+		},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if res1.FinishReason != "tool_calls" || len(res1.ToolCalls) != 1 {
+		t.Fatalf("unexpected res1: %+v", res1)
+	}
+	if res1.ToolCalls[0].ToolName != "get_weather" || res1.ToolCalls[0].ToolCallID != "call_weather_1" {
+		t.Fatalf("unexpected tool call: %+v", res1.ToolCalls[0])
+	}
+
+	var streamed bytes.Buffer
+	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		ModelID: "gemini-4-neon-high",
+		Tools:   []McpToolDefinition{{Name: "copilot-get_weather", ProviderIdentifier: "copilot", ToolName: "get_weather"}},
+		Results: []ToolResult{{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`}},
+	}, TurnCallbacks{
+		OnTextDelta: func(s string) { streamed.WriteString(s) },
+	})
+	if err != nil || !matched {
+		t.Fatalf("ContinueWithToolResults matched=%v err=%v", matched, err)
+	}
+	if res2.FinishReason != "stop" || res2.Text != "Tokyo is 22C and sunny." || streamed.String() != res2.Text {
+		t.Fatalf("unexpected res2: %+v streamed=%q", res2, streamed.String())
+	}
+	if res2.Usage.InputTokens != 100 || res2.Usage.OutputTokens != 12 {
+		t.Fatalf("unexpected usage: %+v", res2.Usage)
+	}
+}
