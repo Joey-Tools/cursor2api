@@ -1426,3 +1426,51 @@ func TestBridgeRespectsRequiredToolParamsAndExplicitWorkspaceRootWD(t *testing.T
 		t.Fatalf("expected explicit workspace root workingDirectory to still wrap cd, got %q", cmd)
 	}
 }
+
+func TestBridgedShellPropagatesExitCodeAndIdleWatchdogInterruptsBlockedSend(t *testing.T) {
+	// 1. Copilot trailing shellId exit code footer and explicit IsError must propagate non-zero exit codes.
+	if code, isErr := inferShellExitCode(ToolResult{Content: "boom\n<shellId: 42 completed with exit code 2>"}); !isErr || code != 2 {
+		t.Fatalf("expected (2, true), got (%d, %v)", code, isErr)
+	}
+	if code, isErr := inferShellExitCode(ToolResult{Content: "ok\n<shellId: 42 completed with exit code 0>"}); isErr || code != 0 {
+		t.Fatalf("expected (0, false), got (%d, %v)", code, isErr)
+	}
+	if code, isErr := inferShellExitCode(ToolResult{Content: "failed", IsError: true}); !isErr || code != 1 {
+		t.Fatalf("expected (1, true), got (%d, %v)", code, isErr)
+	}
+
+	// 2. Idle watchdog must asynchronously close the stream and interrupt a blocked Send().
+	streamClosed := make(chan struct{})
+	var closeOnce sync.Once
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(func(msg *AgentClientMessage, _ chan recvItem) {
+				if msg.KvClientMessage != nil {
+					<-streamClosed
+				}
+			})
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				KvServerMessage: &KvServerMessage{
+					ID:          1,
+					SetBlobArgs: &SetBlobArgs{BlobID: "b1", BlobData: "ZGF0YQ=="},
+				},
+			}}
+			return &cancelObservingStream{
+				mockStream: ms,
+				onClose:    func() { closeOnce.Do(func() { close(streamClosed) }) },
+			}, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	sm.SetStreamIdleTimeout(50 * time.Millisecond)
+	defer sm.Close()
+
+	_, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "hi",
+	}, TurnCallbacks{})
+	if !errors.Is(err, ErrStreamStalled) {
+		t.Fatalf("expected ErrStreamStalled when Send() blocks past idle timeout, got %v", err)
+	}
+}

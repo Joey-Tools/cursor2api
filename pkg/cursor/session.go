@@ -11,10 +11,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -686,9 +689,36 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 		return nil, false, nil
 	}
 
-	// Keep synchronous Send() writes cancellable by the caller's ctx; unlink once
-	// all tool results have been written so driveUntilPauseOrDone owns lifecycle.
+	// Keep synchronous Send() writes cancellable by the caller's ctx AND bounded by
+	// the stream idle watchdog so a stalled upstream pipe never hangs continuation.
 	stopSendCancel := context.AfterFunc(ctx, ps.close)
+	var sendStalled atomic.Bool
+	var sendWatchMu sync.Mutex
+	sendWatchStopped := false
+	var sendWatchTimer *time.Timer
+	idleTimeout := m.getStreamIdleTimeout()
+	if idleTimeout > 0 {
+		sendWatchTimer = time.AfterFunc(idleTimeout, func() {
+			sendWatchMu.Lock()
+			stopped := sendWatchStopped
+			sendWatchMu.Unlock()
+			if stopped {
+				return
+			}
+			sendStalled.Store(true)
+			m.debugf("cursor stream send stalled during continuation: conv=%s timeout=%s", ps.id, idleTimeout)
+			ps.close()
+		})
+	}
+	stopSendWatch := func() {
+		sendWatchMu.Lock()
+		sendWatchStopped = true
+		if sendWatchTimer != nil {
+			sendWatchTimer.Stop()
+		}
+		sendWatchMu.Unlock()
+	}
+
 	pendingList := make([]ToolCallRequest, 0, len(ps.pending))
 	for _, pending := range ps.pending {
 		pendingList = append(pendingList, pending)
@@ -702,14 +732,19 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 	for _, pending := range pendingList {
 		res, ok := byID[pending.ToolCallID]
 		if err := sendToolResultForPending(ps, pending, res, ok); err != nil {
+			stopSendWatch()
 			stopSendCancel()
 			ps.close()
+			if sendStalled.Load() {
+				return nil, true, fmt.Errorf("%w: blocked writing tool result for %s", ErrStreamStalled, idleTimeout)
+			}
 			if ctx.Err() != nil {
 				return nil, true, ctx.Err()
 			}
 			return nil, false, nil
 		}
 	}
+	stopSendWatch()
 	stopSendCancel()
 	if ctx.Err() != nil {
 		ps.close()
@@ -719,6 +754,33 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 
 	res, err := m.driveUntilPauseOrDone(ctx, ps, in.MaxOutputTokens, cb)
 	return res, true, err
+}
+
+var copilotShellExitRe = regexp.MustCompile(`(?i)(?:<shellId:[^>]*\bexit code (\d+)\s*>|(?:command failed with|exited with|exit) (?:code|status)[:\s]+(\d+))\s*$`)
+
+// inferShellExitCode extracts the shell exit status from explicit ToolResult.IsError
+// or a trailing shell-runner footer (such as Copilot's `<shellId: ... completed with exit code N>`).
+func inferShellExitCode(res ToolResult) (exitCode uint32, isErr bool) {
+	trimmed := strings.TrimSpace(res.Content)
+	if m := copilotShellExitRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		rawCode := m[1]
+		if rawCode == "" {
+			rawCode = m[2]
+		}
+		if parsed, err := strconv.ParseUint(rawCode, 10, 32); err == nil {
+			if parsed != 0 {
+				return uint32(parsed), true
+			}
+			if res.IsError {
+				return 1, true
+			}
+			return 0, false
+		}
+	}
+	if res.IsError {
+		return 1, true
+	}
+	return 0, false
 }
 
 func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res ToolResult, ok bool) error {
@@ -748,6 +810,7 @@ func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res To
 			}
 			return sendStreamClose(ps.stream, pending.ExecNumericID)
 		}
+		exitCode, isErr := inferShellExitCode(res)
 		if err := ps.stream.Send(&AgentClientMessage{
 			ExecClientMessage: &ExecClientMessage{
 				ID:     pending.ExecNumericID,
@@ -761,7 +824,7 @@ func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res To
 		}
 		if res.Content != "" {
 			var chunk *ShellStream
-			if res.IsError {
+			if isErr {
 				chunk = &ShellStream{Stderr: &ShellStreamOutput{Data: res.Content}}
 			} else {
 				chunk = &ShellStream{Stdout: &ShellStreamOutput{Data: res.Content}}
@@ -775,10 +838,6 @@ func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res To
 			}); err != nil {
 				return err
 			}
-		}
-		exitCode := uint32(0)
-		if res.IsError {
-			exitCode = 1
 		}
 		if err := ps.stream.Send(&AgentClientMessage{
 			ExecClientMessage: &ExecClientMessage{
@@ -804,12 +863,12 @@ func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res To
 					Reason:           "tool call result was omitted by client",
 				},
 			}
-		} else if res.IsError {
+		} else if exitCode, isErr := inferShellExitCode(res); isErr {
 			sr = &ShellResult{
 				Failure: &ShellFailure{
 					Command:          pending.BridgedCommand,
 					WorkingDirectory: cwd,
-					ExitCode:         1,
+					ExitCode:         int(exitCode),
 					Stderr:           res.Content,
 				},
 			}
@@ -981,8 +1040,11 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 		graceTimer       *time.Timer
 		graceCh          <-chan time.Time
 		idleTimeout      = m.getStreamIdleTimeout()
+		idleMu           sync.Mutex
+		idleStopped      bool
 		idleTimer        *time.Timer
-		idleCh           <-chan time.Time
+		idleGen          uint64
+		stalled          atomic.Bool
 		sawTokenDelta    bool
 		streamedTokens   int64
 		accumulatedRunes int64
@@ -1003,28 +1065,53 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 	defer stopGrace()
 
 	stopIdle := func() {
+		idleMu.Lock()
+		idleStopped = true
 		if idleTimer != nil {
-			if !idleTimer.Stop() {
-				select {
-				case <-idleTimer.C:
-				default:
-				}
-			}
+			idleTimer.Stop()
 			idleTimer = nil
-			idleCh = nil
 		}
+		idleMu.Unlock()
 	}
 	defer stopIdle()
 
+	// Watchdog runs via time.AfterFunc so expiration asynchronously closes ps
+	// and interrupts both blocked Recv() and blocked synchronous Send() writes.
 	resetIdle := func() {
 		if idleTimeout <= 0 {
 			return
 		}
-		stopIdle()
-		idleTimer = time.NewTimer(idleTimeout)
-		idleCh = idleTimer.C
+		idleMu.Lock()
+		if idleStopped {
+			idleMu.Unlock()
+			return
+		}
+		if idleTimer != nil {
+			idleTimer.Stop()
+		}
+		idleGen++
+		gen := idleGen
+		idleTimer = time.AfterFunc(idleTimeout, func() {
+			idleMu.Lock()
+			active := !idleStopped && idleGen == gen
+			idleMu.Unlock()
+			if !active {
+				return
+			}
+			stalled.Store(true)
+			m.debugf("cursor stream stalled: conv=%s no substantive update for %s", ps.id, idleTimeout)
+			ps.close()
+		})
+		idleMu.Unlock()
 	}
 	resetIdle()
+
+	stallErr := func(fallback error) error {
+		if stalled.Load() {
+			return fmt.Errorf("%w: no substantive update for %s", ErrStreamStalled, idleTimeout)
+		}
+		return fallback
+	}
 
 	pauseAndReturn := func() *TurnResult {
 		stopGrace()
@@ -1060,12 +1147,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 		select {
 		case <-ctx.Done():
 			ps.close()
-			return nil, ctx.Err()
-
-		case <-idleCh:
-			m.debugf("cursor stream stalled: conv=%s no substantive update for %s", ps.id, idleTimeout)
-			ps.close()
-			return nil, fmt.Errorf("%w: no substantive update for %s", ErrStreamStalled, idleTimeout)
+			return nil, stallErr(ctx.Err())
 
 		case <-graceCh:
 			if len(pendingBatch) > 0 {
@@ -1076,6 +1158,9 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 		case item, ok := <-ps.recvCh:
 			if !ok {
 				ps.close()
+				if stalled.Load() {
+					return nil, stallErr(nil)
+				}
 				if len(pendingBatch) > 0 {
 					return &TurnResult{
 						Text:         textBuf.String(),
@@ -1094,6 +1179,9 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 			}
 			if item.err != nil {
 				ps.close()
+				if stalled.Load() {
+					return nil, stallErr(item.err)
+				}
 				if errors.Is(item.err, io.EOF) {
 					if len(pendingBatch) > 0 {
 						return &TurnResult{
@@ -1147,7 +1235,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 				m.debugf("cursor interactionQuery: conv=%s id=%d", ps.id, msg.InteractionQuery.ID)
 				if err := handleInteractionQuery(ps.stream, msg.InteractionQuery); err != nil {
 					ps.close()
-					return nil, err
+					return nil, stallErr(err)
 				}
 				continue
 			}
@@ -1155,7 +1243,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 			if msg.KvServerMessage != nil {
 				if err := handleKVMessage(ps, msg.KvServerMessage); err != nil {
 					ps.close()
-					return nil, err
+					return nil, stallErr(err)
 				}
 				continue
 			}
@@ -1173,7 +1261,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						},
 					}); err != nil {
 						ps.close()
-						return nil, err
+						return nil, stallErr(err)
 					}
 					continue
 				}
@@ -1187,7 +1275,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						},
 					}); err != nil {
 						ps.close()
-						return nil, err
+						return nil, stallErr(err)
 					}
 					continue
 				}
@@ -1201,7 +1289,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						},
 					}); err != nil {
 						ps.close()
-						return nil, err
+						return nil, stallErr(err)
 					}
 					continue
 				}
@@ -1214,7 +1302,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						},
 					}); err != nil {
 						ps.close()
-						return nil, err
+						return nil, stallErr(err)
 					}
 					continue
 				}
@@ -1239,7 +1327,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						},
 					}); err != nil {
 						ps.close()
-						return nil, err
+						return nil, stallErr(err)
 					}
 					if expectedCalls > 0 || len(pendingBatch) > 0 {
 						inlineHandled++
@@ -1299,7 +1387,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 				m.debugf("cursor rejecting built-in exec: conv=%s id=%d kind=%s", ps.id, ex.ID, describeExecKind(ex))
 				if err := rejectBuiltinExec(ps.stream, ex, ps.tools); err != nil {
 					ps.close()
-					return nil, err
+					return nil, stallErr(err)
 				}
 				if expectedCalls > 0 || len(pendingBatch) > 0 {
 					inlineHandled++
