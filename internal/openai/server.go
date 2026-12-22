@@ -27,6 +27,7 @@ type ServerConfig struct {
 	Sessions       *cursor.SessionManager
 	AuthStatusFunc func(context.Context) cursor.AuthStatus
 	AccountKeyFunc func(context.Context) string
+	Logger         func(format string, args ...any)
 }
 
 // Server serves OpenAI-compatible /v1/models and /v1/chat/completions endpoints backed by Cursor.
@@ -491,19 +492,27 @@ func (s *Server) handleStreamingCompletion(
 	writeMu.Unlock()
 }
 
+func (s *Server) logf(format string, args ...any) {
+	if s.cfg.Logger != nil {
+		s.cfg.Logger(format, args...)
+	}
+}
+
 func (s *Server) executeTurn(
 	ctx context.Context,
 	opts turnRequestOptions,
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
+	start := time.Now()
 	accountKey := ""
 	if s.cfg.AccountKeyFunc != nil {
 		accountKey = s.cfg.AccountKeyFunc(ctx)
 	}
 
 	var (
-		res *cursor.TurnResult
-		err error
+		res   *cursor.TurnResult
+		err   error
+		route = "fresh"
 	)
 	if len(opts.trailingToolResults) > 0 {
 		var matched bool
@@ -515,9 +524,11 @@ func (s *Server) executeTurn(
 			MaxOutputTokens: opts.maxOutputTokens,
 			Results:         opts.trailingToolResults,
 		}, cb); matched {
+			route = "continue"
 			if err == nil && res != nil && res.FinishReason == "stop" && res.Checkpoint != nil {
 				s.cfg.Sessions.SaveCheckpoint(HashConversationHistory(opts.messages, res.Text), res.Checkpoint)
 			}
+			s.logTurnSummary(opts.model.ModelID, route, time.Since(start), res, err)
 			return res, err
 		}
 	}
@@ -536,10 +547,36 @@ func (s *Server) executeTurn(
 		DeltaUserText:     opts.deltaUserText,
 		DeltaImages:       opts.deltaImages,
 	}, cb)
+	if res != nil && res.ResumedFromCheckpoint {
+		route = "checkpoint"
+	}
 	if err == nil && res != nil && res.FinishReason == "stop" && res.Checkpoint != nil {
 		s.cfg.Sessions.SaveCheckpoint(HashConversationHistory(opts.messages, res.Text), res.Checkpoint)
 	}
+	s.logTurnSummary(opts.model.ModelID, route, time.Since(start), res, err)
 	return res, err
+}
+
+func (s *Server) logTurnSummary(model, route string, dur time.Duration, res *cursor.TurnResult, err error) {
+	if s.cfg.Logger == nil {
+		return
+	}
+	if err != nil {
+		s.logf("turn model=%s route=%s dur=%dms err=%v", model, route, dur.Milliseconds(), err)
+		return
+	}
+	if res == nil {
+		return
+	}
+	bridged := 0
+	for _, tc := range res.ToolCalls {
+		if tc.BridgedKind != "" {
+			bridged++
+		}
+	}
+	s.logf("turn model=%s route=%s finish=%s dur=%dms tools=%d bridged=%d in=%d out=%d cache=%d",
+		model, route, res.FinishReason, dur.Milliseconds(), len(res.ToolCalls), bridged,
+		res.Usage.InputTokens, res.Usage.OutputTokens, res.Usage.CacheReadTokens)
 }
 
 func resolveMaxOutputTokens(maxTokens, maxCompTokens *int) (int, error) {
@@ -582,8 +619,9 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 		}
 	} else if errors.Is(err, context.Canceled) {
 		status = 499
-	} else if errors.Is(err, context.DeadlineExceeded) {
+	} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, cursor.ErrStreamStalled) {
 		status = http.StatusGatewayTimeout
+		errType = "upstream_timeout"
 	}
 
 	writeError(w, status, errType, err.Error(), errCode)

@@ -1025,3 +1025,357 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 		t.Fatalf("unexpected usage: %+v", res2.Usage)
 	}
 }
+
+func TestShellStreamAndReadBridgingToCopilotTools(t *testing.T) {
+	var sent []*AgentClientMessage
+	var mu sync.Mutex
+	stage := 0
+
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(func(msg *AgentClientMessage, inCh chan recvItem) {
+				mu.Lock()
+				sent = append(sent, msg)
+				mu.Unlock()
+				// After ShellStream streamClose, emit ReadArgs + RedactedReadArgs in batch.
+				if stage == 0 && msg.ExecClientControlMessage != nil && msg.ExecClientControlMessage.StreamClose != nil {
+					stage = 1
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 2},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:       2,
+							ExecID:   "exec-read-1",
+							ReadArgs: json.RawMessage(`{"path":"/tmp/demo.txt","toolCallId":"call_read_1","offset":10,"limit":20}`),
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:               3,
+							ExecID:           "exec-rread-2",
+							RedactedReadArgs: json.RawMessage(`{"path":"/tmp/secret.txt","toolCallId":"call_rread_2"}`),
+						},
+					}}
+					return
+				}
+				// After both ReadResult and RedactedReadResult are sent, finish turn.
+				if stage == 1 && msg.ExecClientMessage != nil && msg.ExecClientMessage.RedactedReadResult != nil {
+					stage = 2
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TextDelta: &TextDeltaUpdate{Text: "bridged-done"},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TurnEnded: &TurnEndedUpdate{InputTokens: 50, OutputTokens: 5},
+						},
+					}}
+				}
+			})
+
+			// Allowlist precheck + ShellStreamArgs with non-default workingDirectory.
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:                         0,
+					ExecID:                     "exec-precheck",
+					ShellAllowlistPrecheckArgs: json.RawMessage(`{}`),
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:              1,
+					ExecID:          "exec-shell-stream",
+					ShellStreamArgs: json.RawMessage(`{"command":"echo hi","workingDirectory":"/tmp/work","toolCallId":"call_shell_1","description":"Print hi"}`),
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	tools := []McpToolDefinition{
+		{
+			Name:               "copilot-bash",
+			ProviderIdentifier: "copilot",
+			ToolName:           "bash",
+			InputSchemaJSON:    `{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"},"mode":{"type":"string"}}}`,
+		},
+		{
+			Name:               "copilot-view",
+			ProviderIdentifier: "copilot",
+			ToolName:           "view",
+			InputSchemaJSON:    `{"type":"object","properties":{"path":{"type":"string"},"view_range":{"type":"array"}}}`,
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	// Turn 0: ShellStreamArgs bridged to bash
+	res0, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:          UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText:       "run shell",
+		Tools:          tools,
+		WorkspacePaths: []string{"/tmp/ws"},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if res0.FinishReason != "tool_calls" || len(res0.ToolCalls) != 1 {
+		t.Fatalf("unexpected res0: %+v", res0)
+	}
+	tc0 := res0.ToolCalls[0]
+	if tc0.ToolName != "bash" || tc0.BridgedKind != BridgedKindShellStream || tc0.ToolCallID != "call_shell_1" {
+		t.Fatalf("unexpected bridged shell call: %+v", tc0)
+	}
+	var bashArgs map[string]any
+	if err := json.Unmarshal([]byte(tc0.ArgumentsJSON), &bashArgs); err != nil {
+		t.Fatalf("unmarshal bash args: %v", err)
+	}
+	if bashArgs["description"] != "Print hi" || bashArgs["mode"] != "sync" {
+		t.Fatalf("unexpected bash args: %+v", bashArgs)
+	}
+	if cmd, _ := bashArgs["command"].(string); !bytes.Contains([]byte(cmd), []byte("cd '/tmp/work'")) {
+		t.Fatalf("expected workingDirectory wrapper in command, got %q", cmd)
+	}
+
+	// Turn 1: Return bash result -> expect start, stdout, exit, streamClose, then bridged view calls!
+	res1, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		Model:   UsableModel{ModelID: "gemini-4-neon-high"},
+		Tools:   tools,
+		Results: []ToolResult{{ToolCallID: "call_shell_1", Content: "hi\n"}},
+	}, TurnCallbacks{})
+	if err != nil || !matched {
+		t.Fatalf("ContinueWithToolResults turn 1: matched=%v err=%v", matched, err)
+	}
+	if res1.FinishReason != "tool_calls" || len(res1.ToolCalls) != 2 {
+		t.Fatalf("expected 2 bridged view calls, got %+v", res1)
+	}
+	if res1.ToolCalls[0].ToolName != "view" || res1.ToolCalls[0].BridgedKind != BridgedKindRead {
+		t.Fatalf("unexpected first view call: %+v", res1.ToolCalls[0])
+	}
+	var viewArgs0 map[string]any
+	_ = json.Unmarshal([]byte(res1.ToolCalls[0].ArgumentsJSON), &viewArgs0)
+	if viewArgs0["path"] != "/tmp/demo.txt" {
+		t.Fatalf("unexpected view path: %+v", viewArgs0)
+	}
+	vr, _ := viewArgs0["view_range"].([]any)
+	if len(vr) != 2 || vr[0] != float64(10) || vr[1] != float64(29) {
+		t.Fatalf("expected view_range [10 29], got %+v", viewArgs0["view_range"])
+	}
+	if res1.ToolCalls[1].ToolName != "view" || res1.ToolCalls[1].BridgedKind != BridgedKindRedactedRead {
+		t.Fatalf("unexpected second view call: %+v", res1.ToolCalls[1])
+	}
+
+	// Turn 2: Return both view results -> expect ReadResult.Success & RedactedReadResult.Success -> done.
+	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		Model: UsableModel{ModelID: "gemini-4-neon-high"},
+		Tools: tools,
+		Results: []ToolResult{
+			{ToolCallID: "call_read_1", Content: "line1\nline2"},
+			{ToolCallID: "call_rread_2", Content: "secret"},
+		},
+	}, TurnCallbacks{})
+	if err != nil || !matched || res2.FinishReason != "stop" || res2.Text != "bridged-done" {
+		t.Fatalf("turn 2 failed: matched=%v err=%v res=%+v", matched, err, res2)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawPrecheckTrue, sawStart, sawStdout, sawExit, sawStreamClose, sawReadOK, sawRedactedOK bool
+	for _, m := range sent {
+		if m.ExecClientMessage != nil {
+			ec := m.ExecClientMessage
+			if ec.ShellAllowlistPrecheckResult != nil && ec.ShellAllowlistPrecheckResult.Allowlisted {
+				sawPrecheckTrue = true
+			}
+			if ec.ShellStream != nil {
+				if ec.ShellStream.Start != nil {
+					sawStart = true
+				}
+				if ec.ShellStream.Stdout != nil && ec.ShellStream.Stdout.Data == "hi\n" {
+					sawStdout = true
+				}
+				if ec.ShellStream.Exit != nil && ec.ShellStream.Exit.Code == 0 {
+					sawExit = true
+				}
+			}
+			if ec.ReadResult != nil && ec.ReadResult.Success != nil && ec.ReadResult.Success.Content == "line1\nline2" && ec.ReadResult.Success.RangeApplied {
+				sawReadOK = true
+			}
+			if ec.RedactedReadResult != nil && ec.RedactedReadResult.Success != nil && ec.RedactedReadResult.Success.Content == "secret" && ec.RedactedReadResult.Success.Redacted {
+				sawRedactedOK = true
+			}
+		}
+		if m.ExecClientControlMessage != nil && m.ExecClientControlMessage.StreamClose != nil && m.ExecClientControlMessage.StreamClose.ID == 1 {
+			sawStreamClose = true
+		}
+	}
+	if !sawPrecheckTrue || !sawStart || !sawStdout || !sawExit || !sawStreamClose || !sawReadOK || !sawRedactedOK {
+		t.Fatalf("missing bridged wire frames: precheck=%v start=%v stdout=%v exit=%v close=%v read=%v redacted=%v",
+			sawPrecheckTrue, sawStart, sawStdout, sawExit, sawStreamClose, sawReadOK, sawRedactedOK)
+	}
+}
+
+func TestShellStreamRejectionSendsStreamCloseAndUnknownExecThrows(t *testing.T) {
+	var sent []*AgentClientMessage
+	var mu sync.Mutex
+
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(func(msg *AgentClientMessage, inCh chan recvItem) {
+				mu.Lock()
+				sent = append(sent, msg)
+				mu.Unlock()
+				if msg.ExecClientControlMessage != nil && msg.ExecClientControlMessage.Throw != nil {
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TextDelta: &TextDeltaUpdate{Text: "recovered"},
+						},
+					}}
+					inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TurnEnded: &TurnEndedUpdate{InputTokens: 10, OutputTokens: 1},
+						},
+					}}
+				}
+			})
+
+			// Caller has NO bash/view tools -> shellStreamArgs must send shellStream.rejected + streamClose,
+			// redactedReadArgs must send redactedReadResult.rejected, unknown exec must send control throw,
+			// and askQuestion/createPlan interaction queries must use exact nested response fields.
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:              10,
+					ExecID:          "exec-ss",
+					ShellStreamArgs: json.RawMessage(`{"command":"pwd"}`),
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:               11,
+					ExecID:           "exec-rr",
+					RedactedReadArgs: json.RawMessage(`{"path":"/etc/hosts"}`),
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionQuery: &InteractionQuery{
+					ID:                          12,
+					AskQuestionInteractionQuery: json.RawMessage(`{}`),
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionQuery: &InteractionQuery{
+					ID:                     13,
+					CreatePlanRequestQuery: json.RawMessage(`{}`),
+				},
+			}}
+			// Empty/unknown ExecServerMessage variant (simulating a future server-side field).
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     14,
+					ExecID: "exec-unknown",
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "hi",
+		Tools:    []McpToolDefinition{{Name: "copilot-other", ProviderIdentifier: "copilot", ToolName: "other"}},
+	}, TurnCallbacks{})
+	if err != nil || res.Text != "recovered" {
+		t.Fatalf("StartTurn failed: res=%+v err=%v", res, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var sawShellRejected, sawStreamClose, sawRedactedRejected, sawThrow, sawAskRejected, sawPlanError bool
+	for _, m := range sent {
+		if m.ExecClientMessage != nil {
+			ec := m.ExecClientMessage
+			if ec.ID == 10 && ec.ShellStream != nil && ec.ShellStream.Rejected != nil {
+				sawShellRejected = true
+			}
+			if ec.ID == 11 && ec.RedactedReadResult != nil && ec.RedactedReadResult.Rejected != nil {
+				sawRedactedRejected = true
+			}
+		}
+		if m.ExecClientControlMessage != nil {
+			if m.ExecClientControlMessage.StreamClose != nil && m.ExecClientControlMessage.StreamClose.ID == 10 {
+				sawStreamClose = true
+			}
+			if m.ExecClientControlMessage.Throw != nil && m.ExecClientControlMessage.Throw.ID == 14 {
+				sawThrow = true
+			}
+		}
+		if m.InteractionResponse != nil {
+			ir := m.InteractionResponse
+			if ir.ID == 12 && ir.AskQuestionInteractionResponse != nil && ir.AskQuestionInteractionResponse.Result != nil && ir.AskQuestionInteractionResponse.Result.Rejected != nil {
+				sawAskRejected = true
+			}
+			if ir.ID == 13 && ir.CreatePlanRequestResponse != nil && ir.CreatePlanRequestResponse.Result != nil && ir.CreatePlanRequestResponse.Result.Error != nil {
+				sawPlanError = true
+			}
+		}
+	}
+	if !sawShellRejected || !sawStreamClose || !sawRedactedRejected || !sawThrow || !sawAskRejected || !sawPlanError {
+		t.Fatalf("missing expected protocol replies: shellRej=%v close=%v rreadRej=%v throw=%v ask=%v plan=%v",
+			sawShellRejected, sawStreamClose, sawRedactedRejected, sawThrow, sawAskRejected, sawPlanError)
+	}
+}
+
+func TestHeartbeatOnlyStreamTriggersIdleStallTimeout(t *testing.T) {
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			go func() {
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				for range ticker.C {
+					ms.mu.Lock()
+					closed := ms.closed
+					if !closed {
+						select {
+						case ms.inCh <- recvItem{msg: &AgentServerMessage{
+							InteractionUpdate: &InteractionUpdate{Heartbeat: &struct{}{}},
+						}}:
+						default:
+						}
+					}
+					ms.mu.Unlock()
+					if closed {
+						return
+					}
+				}
+			}()
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	sm.SetStreamIdleTimeout(60 * time.Millisecond)
+	defer sm.Close()
+
+	_, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "hello",
+	}, TurnCallbacks{})
+	if !errors.Is(err, ErrStreamStalled) {
+		t.Fatalf("expected ErrStreamStalled on heartbeat-only stream, got %v", err)
+	}
+}
+
