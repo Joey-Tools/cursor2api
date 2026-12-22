@@ -350,6 +350,49 @@ func TestOpenRunStreamPreservesEarlyHTTPErrorOnLargeUpload(t *testing.T) {
 	}
 }
 
+func TestMaxOutputTokensChunkInvariance(t *testing.T) {
+	runChunks := func(chunks []string) *TurnResult {
+		opener := mockOpener{
+			open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+				ms := newMockStream(nil)
+				for _, ch := range chunks {
+					ms.inCh <- recvItem{msg: &AgentServerMessage{
+						InteractionUpdate: &InteractionUpdate{
+							TextDelta: &TextDeltaUpdate{Text: ch},
+						},
+					}}
+				}
+				ms.inCh <- recvItem{msg: &AgentServerMessage{
+					InteractionUpdate: &InteractionUpdate{
+						TurnEnded: &TurnEndedUpdate{InputTokens: 5, OutputTokens: 2},
+					},
+				}}
+				return ms, nil
+			},
+		}
+		sm := NewSessionManager(opener, time.Minute)
+		defer sm.Close()
+		res, err := sm.StartTurn(context.Background(), RunTurnInput{
+			Model:           UsableModel{ModelID: "gemini-4-neon-high"},
+			UserText:        "go",
+			MaxOutputTokens: 2,
+		}, TurnCallbacks{})
+		if err != nil {
+			t.Fatalf("StartTurn: %v", err)
+		}
+		return res
+	}
+
+	single := runChunks([]string{"aaaaaaaaXXXX"})
+	charByChar := runChunks([]string{"a", "a", "a", "a", "a", "a", "a", "a", "X", "X"})
+	if single.Text != "aaaaaaaa" || charByChar.Text != "aaaaaaaa" {
+		t.Fatalf("chunk-dependent truncation: single=%q charByChar=%q", single.Text, charByChar.Text)
+	}
+	if single.FinishReason != "length" || charByChar.FinishReason != "length" {
+		t.Fatalf("expected length finish reason: single=%q charByChar=%q", single.FinishReason, charByChar.FinishReason)
+	}
+}
+
 func TestFileCapabilityStoreReloadsExternalChanges(t *testing.T) {
 	capPath := filepath.Join(t.TempDir(), "capabilities.json")
 	daemonStore, err := NewFileCapabilityStore(capPath)

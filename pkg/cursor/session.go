@@ -472,17 +472,17 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 	}()
 
 	var (
-		textBuf         strings.Builder
-		thinkingBuf     strings.Builder
-		usage           Usage
-		expectedCalls   int
-		inlineHandled   int
-		pendingBatch    []ToolCallRequest
-		graceTimer      *time.Timer
-		graceCh         <-chan time.Time
-		sawTokenDelta   bool
-		streamedTokens  int64
-		estimatedTokens int64
+		textBuf          strings.Builder
+		thinkingBuf      strings.Builder
+		usage            Usage
+		expectedCalls    int
+		inlineHandled    int
+		pendingBatch     []ToolCallRequest
+		graceTimer       *time.Timer
+		graceCh          <-chan time.Time
+		sawTokenDelta    bool
+		streamedTokens   int64
+		accumulatedRunes int64
 	)
 
 	stopGrace := func() {
@@ -697,17 +697,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 					delta := u.TextDelta.Text
 					hitLimit := false
 					if maxOutputTokens > 0 && !sawTokenDelta {
-						remaining := int64(maxOutputTokens) - estimatedTokens
-						if remaining <= 0 {
-							delta = ""
-							hitLimit = true
-						} else if est := estimateTextTokens(delta); est >= remaining {
-							delta = truncateToEstimatedTokens(delta, remaining)
-							estimatedTokens = int64(maxOutputTokens)
-							hitLimit = true
-						} else {
-							estimatedTokens += est
-						}
+						delta, accumulatedRunes, hitLimit = applyRuneBudget(delta, accumulatedRunes, int64(maxOutputTokens)*4)
 					}
 					if delta != "" {
 						textBuf.WriteString(delta)
@@ -727,22 +717,26 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 					}
 				}
 				if u.ThinkingDelta != nil && u.ThinkingDelta.Text != "" {
-					thinkingBuf.WriteString(u.ThinkingDelta.Text)
-					if cb.OnThinkingDelta != nil {
-						cb.OnThinkingDelta(u.ThinkingDelta.Text)
-					}
+					delta := u.ThinkingDelta.Text
+					hitLimit := false
 					if maxOutputTokens > 0 && !sawTokenDelta {
-						estimatedTokens += estimateTextTokens(u.ThinkingDelta.Text)
-						if estimatedTokens >= int64(maxOutputTokens) && len(pendingBatch) == 0 {
-							usage.OutputTokens = estimatedTokens
-							ps.close()
-							return &TurnResult{
-								Text:         textBuf.String(),
-								Thinking:     thinkingBuf.String(),
-								Usage:        usage,
-								FinishReason: "length",
-							}, nil
+						delta, accumulatedRunes, hitLimit = applyRuneBudget(delta, accumulatedRunes, int64(maxOutputTokens)*4)
+					}
+					if delta != "" {
+						thinkingBuf.WriteString(delta)
+						if cb.OnThinkingDelta != nil {
+							cb.OnThinkingDelta(delta)
 						}
+					}
+					if hitLimit && len(pendingBatch) == 0 {
+						usage.OutputTokens = int64(maxOutputTokens)
+						ps.close()
+						return &TurnResult{
+							Text:         textBuf.String(),
+							Thinking:     thinkingBuf.String(),
+							Usage:        usage,
+							FinishReason: "length",
+						}, nil
 					}
 				}
 				if u.ToolRequestsListed != nil && u.ToolRequestsListed.CallCount > 0 {
@@ -972,25 +966,21 @@ func compactRawJSONObject(raw json.RawMessage) string {
 	return string(trimmed)
 }
 
-func estimateTextTokens(s string) int64 {
-	runes := int64(len([]rune(s)))
-	if runes == 0 {
-		return 0
+// applyRuneBudget accounts for output across accumulated runes (~4 runes per token)
+// so streaming chunk boundaries do not skew max_tokens enforcement.
+func applyRuneBudget(delta string, accumulated, maxRunes int64) (kept string, nextAccumulated int64, hitLimit bool) {
+	remaining := maxRunes - accumulated
+	if remaining <= 0 {
+		return "", maxRunes, true
 	}
-	// Approximate ~4 runes per token, rounding up so every non-empty delta counts >= 1.
-	return (runes + 3) / 4
-}
-
-func truncateToEstimatedTokens(s string, maxTokens int64) string {
-	if maxTokens <= 0 {
-		return ""
+	runes := []rune(delta)
+	if int64(len(runes)) < remaining {
+		return delta, accumulated + int64(len(runes)), false
 	}
-	runes := []rune(s)
-	maxRunes := int(maxTokens * 4)
-	if len(runes) <= maxRunes {
-		return s
+	if int64(len(runes)) == remaining {
+		return delta, maxRunes, true
 	}
-	return string(runes[:maxRunes])
+	return string(runes[:remaining]), maxRunes, true
 }
 
 func hashString(s string) string {
