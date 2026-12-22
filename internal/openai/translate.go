@@ -121,7 +121,9 @@ func ParseToolChoice(raw any) (ToolChoiceDirective, error) {
 	switch v := raw.(type) {
 	case string:
 		switch strings.ToLower(strings.TrimSpace(v)) {
-		case "", "auto":
+		case "", "auto", "validated":
+			// GitHub Copilot CLI/Desktop sends Gemini's "validated" mode as tool_choice
+			// for Gemini models; treat it equivalently to "auto".
 			return ToolChoiceDirective{Mode: "auto"}, nil
 		case "none":
 			return ToolChoiceDirective{Mode: "none"}, nil

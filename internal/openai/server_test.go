@@ -290,6 +290,24 @@ func TestToolChoiceConstraints(t *testing.T) {
 		t.Fatalf("expected only tool 'b', got %+v", lastReq.McpTools)
 	}
 
+	// tool_choice: "validated" (used by GitHub Copilot for Gemini models) behaves like "auto"
+	bodyValidated := `{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}],
+		"tool_choice": "validated"
+	}`
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyValidated))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tool_choice=validated got %d: %s", rec.Code, rec.Body.String())
+	}
+	if lastReq.McpTools == nil || len(lastReq.McpTools.McpTools) != 2 {
+		t.Fatalf("expected both tools for tool_choice=validated, got %+v", lastReq.McpTools)
+	}
+
 	// Unknown tool_choice must return 400
 	bodyBad := `{
 		"model": "gemini-4-neon",
