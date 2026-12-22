@@ -713,4 +713,19 @@ func TestVisionAnd1MContextForwarding(t *testing.T) {
 	if openCount != prevOpenCount {
 		t.Fatalf("expected no upstream stream opened for oversized request, got delta=%d", openCount-prevOpenCount)
 	}
+
+	// 5. Escaped characters ('<' -> "\u003c") expanding beyond the 32 MiB Connect frame budget must also return HTTP 400
+	big13MiB := base64.StdEncoding.EncodeToString(make([]byte, 13<<20)) // ~17.3 MiB base64 (< 24 MiB cap)
+	escapedPrompt := strings.Repeat("<", 3<<20)                         // 3 MiB raw -> 18 MiB JSON-escaped (> 31 MiB total)
+	escapedBody := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":[{"type":"text","text":"` + escapedPrompt + `"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big13MiB + `"}}]}]}`
+	reqEsc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(escapedBody))
+	reqEsc.Header.Set("Authorization", "Bearer test-tok")
+	recEsc := httptest.NewRecorder()
+	srv.ServeHTTP(recEsc, reqEsc)
+	if recEsc.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for JSON-escaped frame overflow, got %d: %s", recEsc.Code, recEsc.Body.String())
+	}
+	if openCount != prevOpenCount {
+		t.Fatalf("expected no upstream stream opened for escaped overflow, got delta=%d", openCount-prevOpenCount)
+	}
 }

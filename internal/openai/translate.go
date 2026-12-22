@@ -240,7 +240,7 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 		for _, img := range imgs {
 			totalImageB64 += len(img.DataBase64)
 		}
-		if totalImageB64 > maxAggregateImageBase64Bytes || len(txt)+totalImageB64 > maxRequestFrameBudgetBytes {
+		if totalImageB64 > maxAggregateImageBase64Bytes || jsonEncodedLen(txt)+totalImageB64 > maxRequestFrameBudgetBytes {
 			return nil, fmt.Errorf("aggregate tool result payload exceeds %d-byte upstream frame budget", maxRequestFrameBudgetBytes)
 		}
 		out = append(out, cursor.ToolResult{
@@ -487,11 +487,27 @@ func validateAggregatePayloadBudget(systemPrompt, userPrompt string, images []cu
 			toolsBytes = len(raw) * 2
 		}
 	}
-	estimatedFrame := len(systemPrompt) + len(userPrompt) + totalImageB64 + toolsBytes
+	// Measure actual JSON-encoded prompt lengths (accounting for HTML/unicode escaping such as '<' -> "\u003c")
+	// for both native customSystemPrompt and embedded-fallback representations.
+	nativePromptBytes := jsonEncodedLen(systemPrompt) + jsonEncodedLen(userPrompt)
+	embeddedPromptBytes := jsonEncodedLen(cursor.EmbedSystemPrompt(systemPrompt, userPrompt))
+	promptBytes := max(nativePromptBytes, embeddedPromptBytes)
+	estimatedFrame := promptBytes + totalImageB64 + toolsBytes
 	if estimatedFrame > maxRequestFrameBudgetBytes {
-		return fmt.Errorf("aggregate request payload (%d bytes) exceeds maximum %d-byte upstream frame budget", estimatedFrame, maxRequestFrameBudgetBytes)
+		return fmt.Errorf("aggregate request payload (%d bytes after JSON encoding) exceeds maximum %d-byte upstream frame budget", estimatedFrame, maxRequestFrameBudgetBytes)
 	}
 	return nil
+}
+
+func jsonEncodedLen(s string) int {
+	if s == "" {
+		return 0
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return len(s) * 6
+	}
+	return len(raw)
 }
 
 // ConvertToolCalls maps Cursor MCP tool call requests to OpenAI ToolCall items.
