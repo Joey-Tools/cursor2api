@@ -457,6 +457,7 @@ func (s *Server) executeTurn(
 			AccountKey:      accountKey,
 			ModelID:         model.ModelID,
 			SystemPrompt:    sysPrompt,
+			Tools:           cursorTools,
 			MaxOutputTokens: maxOutputTokens,
 			Results:         trailingToolResults,
 		}, cb); matched {

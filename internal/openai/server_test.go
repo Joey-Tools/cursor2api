@@ -444,10 +444,12 @@ func TestAccountSwitchAndSystemPromptChangeSkipPausedStream(t *testing.T) {
 		fn: func(_ context.Context, _ *cursor.AgentClientMessage) (cursor.Stream, error) {
 			openCount++
 			fs := &fakeStream{inCh: make(chan fakeRecv, 8)}
-			if openCount == 1 || openCount == 3 {
+			if openCount == 1 || openCount == 3 || openCount == 5 {
 				callID := "call_acct_1"
 				if openCount == 3 {
 					callID = "call_sys_1"
+				} else if openCount == 5 {
+					callID = "call_tool_schema_1"
 				}
 				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
 					InteractionUpdate: &cursor.InteractionUpdate{
@@ -524,5 +526,16 @@ func TestAccountSwitchAndSystemPromptChangeSkipPausedStream(t *testing.T) {
 	}
 	if openCount != 4 {
 		t.Fatalf("expected changed system prompt to open fresh stream (4), got %d", openCount)
+	}
+
+	// Case 3: Tool description/schema changed when submitting tool result.
+	if rec := post(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"go3"}],"tools":[{"type":"function","function":{"name":"calc","description":"v1","parameters":{"type":"object","properties":{"a":{"type":"number"}}}}}]}`); rec.Code != 200 {
+		t.Fatalf("case3 turn1: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"go3"},{"role":"assistant","tool_calls":[{"id":"call_tool_schema_1","type":"function","function":{"name":"calc","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_tool_schema_1","content":"ok"}],"tools":[{"type":"function","function":{"name":"calc","description":"v2","parameters":{"type":"object","properties":{"b":{"type":"string"}}}}}]}`); rec.Code != 200 {
+		t.Fatalf("case3 turn2: %d %s", rec.Code, rec.Body.String())
+	}
+	if openCount != 6 {
+		t.Fatalf("expected changed tool schema to open fresh stream (6), got %d", openCount)
 	}
 }

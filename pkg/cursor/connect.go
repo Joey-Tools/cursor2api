@@ -220,23 +220,26 @@ func (c *Client) openRunStreamOnce(ctx context.Context, initial *AgentClientMess
 		return nil, 0, fmt.Errorf("open cursor Run stream: %w", err)
 	}
 
-	if initErr := <-initErrCh; initErr != nil {
-		cancel()
-		_ = resp.Body.Close()
-		_ = pw.Close()
-		return nil, resp.StatusCode, fmt.Errorf("send initial runRequest frame: %w", initErr)
-	}
-
+	// Inspect non-2xx responses before initErr so early upstream rejections (e.g.
+	// HTTP 429/401 before consuming a large initial frame) preserve their ConnectError.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		cancel()
-		_ = resp.Body.Close()
 		_ = pw.Close()
+		_ = resp.Body.Close()
+		<-initErrCh
 		var ce ConnectError
 		if json.Unmarshal(body, &ce) == nil && (ce.Code != "" || ce.Message != "") {
 			return nil, resp.StatusCode, &ce
 		}
 		return nil, resp.StatusCode, fmt.Errorf("cursor Run stream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+
+	if initErr := <-initErrCh; initErr != nil {
+		cancel()
+		_ = resp.Body.Close()
+		_ = pw.Close()
+		return nil, resp.StatusCode, fmt.Errorf("send initial runRequest frame: %w", initErr)
 	}
 
 	return &RunStream{

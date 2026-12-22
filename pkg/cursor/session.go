@@ -85,6 +85,7 @@ type ContinueInput struct {
 	AccountKey      string
 	ModelID         string
 	SystemPrompt    string
+	Tools           []McpToolDefinition
 	MaxOutputTokens int
 	Results         []ToolResult
 }
@@ -105,6 +106,7 @@ type pausedSession struct {
 	accountKey       string
 	modelID          string
 	systemPromptHash string
+	toolsHash        string
 	stream           Stream
 	cancel           context.CancelFunc
 	blobs            map[string]string
@@ -336,6 +338,7 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 		accountKey:       input.AccountKey,
 		modelID:          input.Model.ModelID,
 		systemPromptHash: hashString(input.SystemPrompt),
+		toolsHash:        hashTools(input.Tools),
 		stream:           stream,
 		cancel:           streamCancel,
 		blobs:            make(map[string]string),
@@ -379,7 +382,8 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 
 	if ps.accountKey != in.AccountKey ||
 		(in.ModelID != "" && ps.modelID != "" && !strings.EqualFold(ps.modelID, in.ModelID)) ||
-		ps.systemPromptHash != hashString(in.SystemPrompt) {
+		ps.systemPromptHash != hashString(in.SystemPrompt) ||
+		ps.toolsHash != hashTools(in.Tools) {
 		ps.close()
 		return nil, false, nil
 	}
@@ -991,5 +995,14 @@ func truncateToEstimatedTokens(s string, maxTokens int64) string {
 
 func hashString(s string) string {
 	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashTools(tools []McpToolDefinition) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	raw, _ := json.Marshal(tools)
+	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
 }

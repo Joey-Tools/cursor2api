@@ -198,6 +198,7 @@ func TestContinueWithToolResultsHonorsCallerCancelAndUnblocksPump(t *testing.T) 
 
 	_, matched, err := sm.ContinueWithToolResults(ctx, ContinueInput{
 		ModelID: "gemini-4-neon-high",
+		Tools:   []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
 		Results: []ToolResult{{ToolCallID: "call_cancel_1", Content: "big output"}},
 	}, TurnCallbacks{})
 	if !matched || err == nil {
@@ -308,6 +309,44 @@ func TestAbandonedPausedSessionExpiresWithoutTraffic(t *testing.T) {
 	case <-closedCh:
 	case <-time.After(time.Second):
 		t.Fatal("abandoned paused stream did not expire automatically")
+	}
+}
+
+func TestOpenRunStreamPreservesEarlyHTTPErrorOnLargeUpload(t *testing.T) {
+	// Return HTTP 429 immediately without draining the large request body.
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"code":"resource_exhausted","message":"quota exceeded"}`))
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	tp := NewTokenProvider(AuthConfig{
+		APIKey:   "test-key",
+		Endpoint: srv.URL,
+	})
+	client := NewClient(ClientConfig{
+		Endpoint:   srv.URL,
+		HTTPClient: srv.Client(),
+		Tokens:     tp,
+	})
+
+	largeText := string(bytes.Repeat([]byte("a"), 2<<20))
+	_, err := client.OpenRunStream(context.Background(), &AgentClientMessage{
+		RunRequest: &AgentRunRequest{
+			ConversationState: map[string]any{},
+			Action: &ConversationAction{
+				UserMessageAction: &UserMessageAction{
+					UserMessage: &UserMessage{Text: largeText, MessageID: "m1", Mode: 1},
+				},
+			},
+		},
+	})
+	var ce *ConnectError
+	if !errors.As(err, &ce) || ce.Code != "resource_exhausted" {
+		t.Fatalf("expected ConnectError resource_exhausted, got %v", err)
 	}
 }
 
@@ -710,6 +749,7 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 	var streamed bytes.Buffer
 	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
 		ModelID: "gemini-4-neon-high",
+		Tools:   []McpToolDefinition{{Name: "copilot-get_weather", ProviderIdentifier: "copilot", ToolName: "get_weather"}},
 		Results: []ToolResult{{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`}},
 	}, TurnCallbacks{
 		OnTextDelta: func(s string) { streamed.WriteString(s) },
