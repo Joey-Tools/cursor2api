@@ -210,6 +210,10 @@ func (m *SessionManager) SaveCheckpoint(historyHash string, cp *ConversationChec
 	cp.CreatedAt = now
 	cp.LastUsedAt = now
 	cp.ByteSize = estimateCheckpointBytes(cp)
+	if cp.ByteSize > defaultMaxCheckpointBytes {
+		m.deleteCheckpoint(key)
+		return
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -569,7 +573,6 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 		stream:           stream,
 		cancel:           streamCancel,
 		blobs:            blobs,
-		lastCheckpoint:   append(json.RawMessage(nil), convState...),
 		reqCtx:           reqCtx,
 		tools:            input.Tools,
 		recvCh:           make(chan recvItem, 32),
@@ -903,7 +906,6 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 				}
 
 				if len(ex.McpStateExecArgs) > 0 {
-					inlineHandled++
 					if err := ps.stream.Send(&AgentClientMessage{
 						ExecClientMessage: &ExecClientMessage{
 							ID:     ex.ID,
@@ -925,12 +927,15 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						ps.close()
 						return nil, err
 					}
-					if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
-						if len(pendingBatch) > 0 {
-							return pauseAndReturn(), nil
+					if expectedCalls > 0 {
+						inlineHandled++
+						if len(pendingBatch)+inlineHandled >= expectedCalls {
+							if len(pendingBatch) > 0 {
+								return pauseAndReturn(), nil
+							}
+							expectedCalls = 0
+							inlineHandled = 0
 						}
-						expectedCalls = 0
-						inlineHandled = 0
 					}
 					continue
 				}
@@ -965,17 +970,19 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 
 				// Any Cursor built-in tool call (shell/read/write/grep/ls/etc.): reject and steer
 				// the model back to the client-provided MCP tools.
-				inlineHandled++
 				if err := rejectBuiltinExec(ps.stream, ex, ps.tools); err != nil {
 					ps.close()
 					return nil, err
 				}
-				if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
-					if len(pendingBatch) > 0 {
-						return pauseAndReturn(), nil
+				if expectedCalls > 0 {
+					inlineHandled++
+					if len(pendingBatch)+inlineHandled >= expectedCalls {
+						if len(pendingBatch) > 0 {
+							return pauseAndReturn(), nil
+						}
+						expectedCalls = 0
+						inlineHandled = 0
 					}
-					expectedCalls = 0
-					inlineHandled = 0
 				}
 				continue
 			}

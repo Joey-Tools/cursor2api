@@ -414,7 +414,18 @@ func TestInteractionQueryAllowlistPrecheckAndOutOfOrderToolRequestsListed(t *tes
 					return
 				}
 				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpAllowlistPrecheckResult != nil {
-					// Emit tool_a BEFORE ToolRequestsListed(callCount=2), then tool_b.
+					// Send an earlier standalone MCP discovery call (without ToolRequestsListed),
+					// followed by tool_a BEFORE ToolRequestsListed(callCount=2), then tool_b.
+					inCh <- recvItem{msg: &AgentServerMessage{
+						ExecServerMessage: &ExecServerMessage{
+							ID:               101,
+							ExecID:           "exec-discovery",
+							McpStateExecArgs: json.RawMessage(`{}`),
+						},
+					}}
+					return
+				}
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpStateExecResult != nil {
 					inCh <- recvItem{msg: &AgentServerMessage{
 						ExecServerMessage: &ExecServerMessage{
 							ID:     11,
@@ -467,8 +478,79 @@ func TestInteractionQueryAllowlistPrecheckAndOutOfOrderToolRequestsListed(t *tes
 	if res.FinishReason != "tool_calls" || len(res.ToolCalls) != 2 {
 		t.Fatalf("expected 2 batched tool calls, got %+v", res)
 	}
-	if len(sentResponses) < 2 || sentResponses[0].InteractionResponse == nil || sentResponses[1].ExecClientMessage.McpAllowlistPrecheckResult == nil || !sentResponses[1].ExecClientMessage.McpAllowlistPrecheckResult.Allowlisted {
+	if len(sentResponses) < 3 || sentResponses[0].InteractionResponse == nil || sentResponses[1].ExecClientMessage.McpAllowlistPrecheckResult == nil || !sentResponses[1].ExecClientMessage.McpAllowlistPrecheckResult.Allowlisted {
 		t.Fatalf("unexpected protocol replies: %+v", sentResponses)
+	}
+}
+
+func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			// Resumed turn completes WITHOUT emitting a fresh ConversationCheckpointUpdate.
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TextDelta: &TextDeltaUpdate{Text: "done"},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TurnEnded: &TurnEndedUpdate{InputTokens: 10, OutputTokens: 2},
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	model := UsableModel{ModelID: "gemini-4-neon-high"}
+	// Seed a valid parent checkpoint.
+	sm.SaveCheckpoint("hist-1", &ConversationCheckpoint{
+		ConversationID:   "conv-1",
+		ClientSessionID:  "sess-1",
+		AccountKey:       "acct-1",
+		ModelFingerprint: modelFingerprint(model),
+		SystemPromptHash: hashString("sys"),
+		ToolsHash:        hashTools(nil),
+		State:            json.RawMessage(`{"turns":["t1"]}`),
+		Blobs:            map[string]string{"b1": "ok"},
+	})
+
+	// Resumed turn with NO fresh ConversationCheckpointUpdate must return Checkpoint == nil.
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		AccountKey:        "acct-1",
+		ClientSessionID:   "sess-1",
+		Model:             model,
+		SystemPrompt:      "sys",
+		UserText:          "full",
+		PrefixHistoryHash: "hist-1",
+		DeltaUserText:     "delta",
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if res.Checkpoint != nil {
+		t.Fatalf("expected nil Checkpoint when resumed turn emitted no fresh update, got %+v", res.Checkpoint)
+	}
+
+	// Oversized checkpoint (> 32 MiB) must be skipped without evicting valid entries or overflowing budget.
+	oversized := &ConversationCheckpoint{
+		ConversationID:   "conv-huge",
+		AccountKey:       "acct-1",
+		ModelFingerprint: modelFingerprint(model),
+		SystemPromptHash: hashString("sys"),
+		ToolsHash:        hashTools(nil),
+		State:            json.RawMessage(`{"turns":["huge"]}`),
+		Blobs:            map[string]string{"big": string(bytes.Repeat([]byte("x"), defaultMaxCheckpointBytes+1024))},
+	}
+	sm.SaveCheckpoint("hist-huge", oversized)
+	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-huge"); cp != nil {
+		t.Fatal("oversized checkpoint should not be cached")
+	}
+	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-1"); cp == nil {
+		t.Fatal("valid existing checkpoint should not be evicted by an oversized candidate")
 	}
 }
 
