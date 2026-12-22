@@ -1378,4 +1378,3 @@ func TestHeartbeatOnlyStreamTriggersIdleStallTimeout(t *testing.T) {
 		t.Fatalf("expected ErrStreamStalled on heartbeat-only stream, got %v", err)
 	}
 }
-

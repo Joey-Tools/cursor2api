@@ -844,4 +844,3 @@ func TestStalledUpstreamReturnsGatewayTimeout(t *testing.T) {
 		t.Fatalf("expected 504 on stalled stream, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
-
