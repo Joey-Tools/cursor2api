@@ -74,14 +74,15 @@ type TokenProvider struct {
 	httpClient *http.Client
 	now        func() time.Time
 
-	mu            sync.Mutex
-	source        string
-	accessToken   string
-	refreshToken  string
-	expiresAt     time.Time
-	diskModTime   time.Time
-	diskSize      int64
-	hasDiskLoaded bool
+	mu             sync.Mutex
+	source         string
+	accessToken    string
+	refreshToken   string
+	expiresAt      time.Time
+	lastDiskAccess string
+	diskModTime    time.Time
+	diskSize       int64
+	hasDiskLoaded  bool
 }
 
 // DefaultAuthFilePath returns the default macOS/Unix Cursor CLI auth.json path.
@@ -260,12 +261,13 @@ func (p *TokenProvider) loadFromDiskLocked() error {
 	diskRefresh := strings.TrimSpace(payload.RefreshToken)
 	diskExp := parseJWTExpiry(diskAccess)
 
-	// Never overwrite a newer in-memory refreshed token with stale credentials on disk
-	// (e.g. when PersistRefresh is false and auth.json still holds an earlier token).
-	if p.accessToken != "" && !p.expiresAt.IsZero() && !diskExp.IsZero() && !diskExp.After(p.expiresAt) {
+	// If auth.json still holds the exact same accessToken we already loaded before
+	// an in-memory OAuth refresh (when PersistRefresh is false), keep our refreshed
+	// in-memory credentials. If auth.json changed to different credentials (e.g. an
+	// external account switch or external refresh), always adopt the new disk tokens.
+	if p.accessToken != "" && p.hasDiskLoaded && diskAccess == p.lastDiskAccess && p.accessToken != p.lastDiskAccess {
 		p.diskModTime = info.ModTime()
 		p.diskSize = info.Size()
-		p.hasDiskLoaded = true
 		return nil
 	}
 
@@ -273,6 +275,7 @@ func (p *TokenProvider) loadFromDiskLocked() error {
 	p.accessToken = diskAccess
 	p.refreshToken = diskRefresh
 	p.expiresAt = diskExp
+	p.lastDiskAccess = diskAccess
 	p.diskModTime = info.ModTime()
 	p.diskSize = info.Size()
 	p.hasDiskLoaded = true

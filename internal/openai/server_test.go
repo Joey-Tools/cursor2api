@@ -77,6 +77,11 @@ func newTestServer(t *testing.T, token string, opener cursor.StreamOpener) *Serv
 				DisplayName:    "Gemini Neon High",
 				Aliases:        []string{"gemini-4-neon"},
 			},
+			{
+				ModelID:        "gemini-4-neon-xhigh",
+				DisplayModelID: "gemini-4-neon-xhigh",
+				DisplayName:    "Gemini Neon Extra High",
+			},
 		}, nil
 	}, time.Minute)
 	sm := cursor.NewSessionManager(opener, time.Minute)
@@ -91,11 +96,19 @@ func newTestServer(t *testing.T, token string, opener cursor.StreamOpener) *Serv
 }
 
 func TestModelsAndAuthMiddleware(t *testing.T) {
+	// Empty configured token must still reject unauthenticated requests (fail-closed).
+	noTokSrv := newTestServer(t, "", fakeOpener{})
+	rec := httptest.NewRecorder()
+	noTokSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty token server got %d, want 401", rec.Code)
+	}
+
 	srv := newTestServer(t, "secret-token", fakeOpener{})
 
 	// Missing auth -> 401
 	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
-	rec := httptest.NewRecorder()
+	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("got %d, want 401", rec.Code)
@@ -113,7 +126,7 @@ func TestModelsAndAuthMiddleware(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Data) != 2 || list.Data[0].ID != "gemini-4-neon-high" || list.Data[1].ID != "gemini-4-neon" {
+	if len(list.Data) != 3 || list.Data[0].ID != "gemini-4-neon-high" || list.Data[1].ID != "gemini-4-neon" || list.Data[2].ID != "gemini-4-neon-xhigh" {
 		t.Fatalf("unexpected model list: %+v", list.Data)
 	}
 }
@@ -166,7 +179,7 @@ func TestStreamingToolCallAndContinuation(t *testing.T) {
 		},
 	}
 
-	srv := newTestServer(t, "", opener)
+	srv := newTestServer(t, "test-tok", opener)
 
 	// Turn 1: streaming request with tool -> returns SSE with tool_calls
 	body1 := `{
@@ -176,6 +189,7 @@ func TestStreamingToolCallAndContinuation(t *testing.T) {
 		"tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
 	}`
 	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body1))
+	req1.Header.Set("Authorization", "Bearer test-tok")
 	rec1 := httptest.NewRecorder()
 	srv.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusOK {
@@ -198,6 +212,7 @@ func TestStreamingToolCallAndContinuation(t *testing.T) {
 		"tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
 	}`
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body2))
+	req2.Header.Set("Authorization", "Bearer test-tok")
 	rec2 := httptest.NewRecorder()
 	srv.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
@@ -237,7 +252,7 @@ func TestToolChoiceConstraints(t *testing.T) {
 			return fs, nil
 		},
 	}
-	srv := newTestServer(t, "", opener)
+	srv := newTestServer(t, "test-tok", opener)
 
 	// tool_choice: "none" must strip upstream tools and run in Ask mode (mode=1)
 	bodyNone := `{
@@ -247,7 +262,9 @@ func TestToolChoiceConstraints(t *testing.T) {
 		"tool_choice": "none"
 	}`
 	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyNone)))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyNone))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tool_choice=none got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -263,7 +280,9 @@ func TestToolChoiceConstraints(t *testing.T) {
 		"tool_choice": {"type": "function", "function": {"name": "b"}}
 	}`
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyFn)))
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyFn))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("tool_choice=function got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -278,8 +297,86 @@ func TestToolChoiceConstraints(t *testing.T) {
 		"tool_choice": "unsupported_mode"
 	}`
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyBad)))
+	req = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyBad))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid tool_choice, got %d", rec.Code)
+	}
+}
+
+func TestModelChangeDuringToolResultSkipsPausedStream(t *testing.T) {
+	var openedModels []string
+	opener := fakeOpener{
+		fn: func(_ context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+			modelID := initial.RunRequest.RequestedModel.ModelID
+			openedModels = append(openedModels, modelID)
+			fs := &fakeStream{inCh: make(chan fakeRecv, 8)}
+			if len(openedModels) == 1 {
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						ToolRequestsListed: &cursor.ToolRequestsListedUpdate{CallCount: 1},
+					},
+				}}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					ExecServerMessage: &cursor.ExecServerMessage{
+						ID:     1,
+						ExecID: "e1",
+						McpArgs: &cursor.McpArgs{
+							Name:       "copilot-calc",
+							ToolName:   "calc",
+							ToolCallID: "call_switch_1",
+							Args:       json.RawMessage(`{"expr":"1+1"}`),
+						},
+					},
+				}}
+			} else {
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						TextDelta: &cursor.TextDeltaUpdate{Text: "from-xhigh"},
+					},
+				}}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 10, OutputTokens: 2},
+					},
+				}}
+			}
+			return fs, nil
+		},
+	}
+	srv := newTestServer(t, "test-tok", opener)
+
+	// Turn 1 with gemini-4-neon (resolves to gemini-4-neon-high)
+	req1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "1+1"}],
+		"tools": [{"type": "function", "function": {"name": "calc"}}]
+	}`))
+	req1.Header.Set("Authorization", "Bearer test-tok")
+	rec1 := httptest.NewRecorder()
+	srv.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn1 status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+
+	// Turn 2 switches to gemini-4-neon-xhigh -> must NOT reuse the gemini-4-neon-high stream!
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{
+		"model": "gemini-4-neon-xhigh",
+		"messages": [
+			{"role": "user", "content": "1+1"},
+			{"role": "assistant", "tool_calls": [{"id": "call_switch_1", "type": "function", "function": {"name": "calc", "arguments": "{\"expr\":\"1+1\"}"}}]},
+			{"role": "tool", "tool_call_id": "call_switch_1", "content": "2"}
+		],
+		"tools": [{"type": "function", "function": {"name": "calc"}}]
+	}`))
+	req2.Header.Set("Authorization", "Bearer test-tok")
+	rec2 := httptest.NewRecorder()
+	srv.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2 status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if len(openedModels) != 2 || openedModels[0] != "gemini-4-neon-high" || openedModels[1] != "gemini-4-neon-xhigh" {
+		t.Fatalf("expected fresh stream for switched model, got openedModels=%v", openedModels)
 	}
 }

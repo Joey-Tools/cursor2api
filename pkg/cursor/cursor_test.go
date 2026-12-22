@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,6 +115,110 @@ func TestTokenProviderReloadAndRefresh(t *testing.T) {
 	if err != nil || tok2 != freshJWT || refreshedCalls != 1 {
 		t.Fatalf("expected cached fresh token without re-refresh, got match=%v calls=%d err=%v", tok2 == freshJWT, refreshedCalls, err)
 	}
+
+	// Replacing auth.json with a different account whose token expires earlier
+	// must still adopt the new account immediately.
+	acctBJWT := makeTestJWT(now.Add(1*time.Hour), "user-2")
+	if err := os.WriteFile(authPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"rt-b"}`, acctBJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stB := tp.Status(context.Background())
+	if stB.Subject != "user-2" || !stB.ExpiresAt.Equal(now.Add(1*time.Hour)) {
+		t.Fatalf("Status did not adopt switched account B: %+v", stB)
+	}
+}
+
+func TestRunStreamDetectsTruncatedResponse(t *testing.T) {
+	var body bytes.Buffer
+	_ = WriteConnectFrame(&body, 0, []byte(`{"interactionUpdate":{"textDelta":{"text":"partial"}}}`))
+	// Intentionally omit Connect end-stream frame (flags=2).
+	rs := &RunStream{
+		cancel: func() {},
+		pw:     func() *io.PipeWriter { _, w := io.Pipe(); return w }(),
+		body:   io.NopCloser(&body),
+	}
+	msg, err := rs.Recv()
+	if err != nil || msg.InteractionUpdate == nil || msg.InteractionUpdate.TextDelta.Text != "partial" {
+		t.Fatalf("first frame got msg=%+v err=%v", msg, err)
+	}
+	_, err = rs.Recv()
+	if err == nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on truncated stream, got %v", err)
+	}
+}
+
+func TestContinueWithToolResultsHonorsCallerCancelAndUnblocksPump(t *testing.T) {
+	sendBlocked := make(chan struct{})
+	streamClosed := make(chan struct{})
+	var closeOnce sync.Once
+
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(func(msg *AgentClientMessage, _ chan recvItem) {
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpResult != nil {
+					close(sendBlocked)
+					<-streamClosed
+				}
+			})
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "e1",
+					McpArgs: &McpArgs{
+						Name:       "copilot-t1",
+						ToolName:   "t1",
+						ToolCallID: "call_cancel_1",
+						Args:       json.RawMessage(`{}`),
+					},
+				},
+			}}
+			return &cancelObservingStream{mockStream: ms, onClose: func() { closeOnce.Do(func() { close(streamClosed) }) }}, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res1, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "run",
+		Tools:    []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
+	}, TurnCallbacks{})
+	if err != nil || len(res1.ToolCalls) != 1 {
+		t.Fatalf("StartTurn: res=%+v err=%v", res1, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, matched, err := sm.ContinueWithToolResults(ctx, "gemini-4-neon-high", []ToolResult{
+		{ToolCallID: "call_cancel_1", Content: "big output"},
+	}, TurnCallbacks{})
+	if !matched || err == nil {
+		t.Fatalf("expected cancelled continuation error, got matched=%v err=%v", matched, err)
+	}
+	select {
+	case <-sendBlocked:
+	default:
+		t.Fatal("expected blocked Send path to execute")
+	}
+}
+
+type cancelObservingStream struct {
+	*mockStream
+	onClose func()
+}
+
+func (c *cancelObservingStream) Close() error {
+	if c.onClose != nil {
+		c.onClose()
+	}
+	return c.mockStream.Close()
 }
 
 func TestFileCapabilityStoreReloadsExternalChanges(t *testing.T) {
@@ -513,7 +618,7 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 	}
 
 	var streamed bytes.Buffer
-	res2, matched, err := sm.ContinueWithToolResults(context.Background(), []ToolResult{
+	res2, matched, err := sm.ContinueWithToolResults(context.Background(), "gemini-4-neon-high", []ToolResult{
 		{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`},
 	}, TurnCallbacks{
 		OnTextDelta: func(s string) { streamed.WriteString(s) },

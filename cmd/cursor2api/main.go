@@ -2,15 +2,17 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -62,7 +64,8 @@ Usage:
 
 Environment variables:
   CURSOR2API_ADDR                Listen address (default: 127.0.0.1:8788)
-  CURSOR2API_TOKEN               Optional Bearer token required by clients
+  CURSOR2API_TOKEN               Bearer token required by clients (auto-loaded/generated at CURSOR2API_TOKEN_FILE if unset)
+  CURSOR2API_TOKEN_FILE          Path to local bearer token file (default: ~/.config/cursor2api/token)
   CURSOR2API_AUTH_FILE           Path to Cursor auth.json (default: ~/.cursor/auth.json)
   CURSOR2API_CAPABILITIES_FILE   Per-machine capability state JSON (default: ~/.config/cursor2api/capabilities.json)
   CURSOR2API_ENDPOINT            Cursor API base URL (default: https://api2.cursor.sh)
@@ -110,14 +113,25 @@ func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	cf := registerCommonFlags(fs)
 	addr := fs.String("addr", envOr("CURSOR2API_ADDR", "127.0.0.1:8788"), "HTTP listen address")
-	token := fs.String("token", os.Getenv("CURSOR2API_TOKEN"), "Optional Bearer token required by clients")
+	token := fs.String("token", os.Getenv("CURSOR2API_TOKEN"), "Bearer token required by clients (auto-loaded/generated at --token-file if omitted)")
+	tokenFile := fs.String("token-file", envOr("CURSOR2API_TOKEN_FILE", defaultTokenFilePath()), "Path to local bearer token file (0600) used when --token/CURSOR2API_TOKEN is empty")
 	defaultModel := fs.String("default-model", envOr("CURSOR2API_DEFAULT_MODEL", cursor.DefaultModelID), "Default Cursor model ID")
 	exposeThinking := fs.Bool("expose-thinking", envBool("CURSOR2API_EXPOSE_THINKING", true), "Expose thinking deltas as reasoning_content")
 	pausedTTL := fs.Duration("paused-ttl", 10*time.Minute, "Max lifetime for a paused tool-call stream waiting for tool results")
 	_ = fs.Parse(args)
 
-	if strings.TrimSpace(*token) == "" && !isLoopbackAddr(*addr) {
-		log.Printf("WARNING: listening on non-loopback address %s without CURSOR2API_TOKEN; set --token or CURSOR2API_TOKEN", *addr)
+	authToken := strings.TrimSpace(*token)
+	if authToken == "" {
+		loaded, created, err := loadOrCreateTokenFile(*tokenFile)
+		if err != nil {
+			log.Fatalf("resolve bearer token from %q: %v (or pass --token / CURSOR2API_TOKEN)", *tokenFile, err)
+		}
+		authToken = loaded
+		if created {
+			log.Printf("generated local bearer token at %s (mode 0600)", *tokenFile)
+		} else {
+			log.Printf("loaded local bearer token from %s", *tokenFile)
+		}
 	}
 
 	client := buildClient(cf)
@@ -130,7 +144,7 @@ func runServe(args []string) {
 	defer sessions.Close()
 
 	srvHandler := openai.NewServer(openai.ServerConfig{
-		AuthToken:      *token,
+		AuthToken:      authToken,
 		DefaultModel:   *defaultModel,
 		ExposeThinking: *exposeThinking,
 		Catalog:        catalog,
@@ -329,14 +343,33 @@ func envBool(key string, fallback bool) bool {
 	}
 }
 
-func isLoopbackAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
+func defaultTokenFilePath() string {
+	return filepath.Join(filepath.Dir(cursor.DefaultCapabilitiesFilePath()), "token")
+}
+
+func loadOrCreateTokenFile(path string) (token string, created bool, err error) {
+	if raw, readErr := os.ReadFile(path); readErr == nil {
+		if tok := strings.TrimSpace(string(raw)); tok != "" {
+			return tok, false, nil
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return "", false, readErr
 	}
-	if host == "localhost" {
-		return true
+
+	var b [24]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", false, err
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	tok := hex.EncodeToString(b[:])
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", false, err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(tok+"\n"), 0o600); err != nil {
+		return "", false, err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return "", false, err
+	}
+	return tok, true, nil
 }

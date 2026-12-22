@@ -285,11 +285,15 @@ func (s *RunStream) Send(msg *AgentClientMessage) error {
 	return WriteConnectFrame(s.pw, 0, payload)
 }
 
-// Recv reads the next AgentServerMessage frame. It returns io.EOF on clean end-of-stream,
-// or *ConnectError if the server terminated the stream with a Connect error envelope.
+// Recv reads the next AgentServerMessage frame. It returns io.EOF only on an explicit
+// clean Connect end-stream envelope, io.ErrUnexpectedEOF if the body terminates before
+// an end-stream frame, or *ConnectError if the server ended the stream with an error.
 func (s *RunStream) Recv() (*AgentServerMessage, error) {
 	flags, payload, err := ReadConnectFrame(s.body)
 	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("cursor stream ended before Connect end-stream frame: %w", io.ErrUnexpectedEOF)
+		}
 		return nil, err
 	}
 	if flags&connectFlagEndStream != 0 {

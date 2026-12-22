@@ -90,6 +90,7 @@ type SessionManager struct {
 
 type pausedSession struct {
 	id        string
+	modelID   string
 	stream    Stream
 	cancel    context.CancelFunc
 	blobs     map[string]string
@@ -99,6 +100,7 @@ type pausedSession struct {
 	pausedAt  time.Time
 	keys      []string
 	recvCh    chan recvItem
+	doneCh    chan struct{}
 	closeOnce sync.Once
 }
 
@@ -312,22 +314,25 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 	}
 
 	ps := &pausedSession{
-		id:     convID,
-		stream: stream,
-		cancel: streamCancel,
-		blobs:  make(map[string]string),
-		reqCtx: reqCtx,
-		tools:  input.Tools,
-		recvCh: make(chan recvItem, 32),
+		id:      convID,
+		modelID: input.Model.ModelID,
+		stream:  stream,
+		cancel:  streamCancel,
+		blobs:   make(map[string]string),
+		reqCtx:  reqCtx,
+		tools:   input.Tools,
+		recvCh:  make(chan recvItem, 32),
+		doneCh:  make(chan struct{}),
 	}
 	go ps.pumpRecv()
 
 	return m.driveUntilPauseOrDone(ctx, ps, cb)
 }
 
-// ContinueWithToolResults resumes a paused Cursor stream matching the given tool results.
-// Returns (nil, false, nil) if no matching live paused session exists (caller should fall back to stateless StartTurn).
-func (m *SessionManager) ContinueWithToolResults(ctx context.Context, results []ToolResult, cb TurnCallbacks) (*TurnResult, bool, error) {
+// ContinueWithToolResults resumes a paused Cursor stream matching the given tool results
+// and requested modelID. Returns (nil, false, nil) if no matching live paused session exists
+// or if the caller switched models (caller should fall back to stateless StartTurn).
+func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID string, results []ToolResult, cb TurnCallbacks) (*TurnResult, bool, error) {
 	m.reapExpired()
 	if len(results) == 0 {
 		return nil, false, nil
@@ -351,7 +356,14 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, results []
 		return nil, false, nil
 	}
 
-	// Send an ExecClientMessage for every pending tool call in this paused turn.
+	if modelID != "" && ps.modelID != "" && !strings.EqualFold(ps.modelID, modelID) {
+		ps.close()
+		return nil, false, nil
+	}
+
+	// Keep synchronous Send() writes cancellable by the caller's ctx; unlink once
+	// all tool results have been written so driveUntilPauseOrDone owns lifecycle.
+	stopSendCancel := context.AfterFunc(ctx, ps.close)
 	for callID, pending := range ps.pending {
 		res, ok := byID[callID]
 		var reply *ExecClientMessage
@@ -378,9 +390,18 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, results []
 			}
 		}
 		if err := ps.stream.Send(&AgentClientMessage{ExecClientMessage: reply}); err != nil {
+			stopSendCancel()
 			ps.close()
+			if ctx.Err() != nil {
+				return nil, true, ctx.Err()
+			}
 			return nil, false, nil
 		}
+	}
+	stopSendCancel()
+	if ctx.Err() != nil {
+		ps.close()
+		return nil, true, ctx.Err()
 	}
 	ps.pending = nil
 
@@ -392,7 +413,11 @@ func (ps *pausedSession) pumpRecv() {
 	defer close(ps.recvCh)
 	for {
 		msg, err := ps.stream.Recv()
-		ps.recvCh <- recvItem{msg: msg, err: err}
+		select {
+		case ps.recvCh <- recvItem{msg: msg, err: err}:
+		case <-ps.doneCh:
+			return
+		}
 		if err != nil {
 			return
 		}
@@ -401,6 +426,7 @@ func (ps *pausedSession) pumpRecv() {
 
 func (ps *pausedSession) close() {
 	ps.closeOnce.Do(func() {
+		close(ps.doneCh)
 		if ps.cancel != nil {
 			ps.cancel()
 		}
@@ -409,6 +435,15 @@ func (ps *pausedSession) close() {
 }
 
 func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSession, cb TurnCallbacks) (*TurnResult, error) {
+	// Keep all synchronous upstream Send() writes cancellable by ctx during active
+	// driving, and unlink only when pausing the stream for a tool-call round-trip.
+	stopTurnCancel := context.AfterFunc(ctx, ps.close)
+	defer func() {
+		if stopTurnCancel != nil {
+			stopTurnCancel()
+		}
+	}()
+
 	var (
 		textBuf       strings.Builder
 		thinkingBuf   strings.Builder
@@ -436,6 +471,10 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 
 	pauseAndReturn := func() *TurnResult {
 		stopGrace()
+		if stopTurnCancel != nil {
+			stopTurnCancel()
+			stopTurnCancel = nil
+		}
 		m.storePaused(ps, pendingBatch)
 		return &TurnResult{
 			Text:         textBuf.String(),

@@ -61,12 +61,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		expected := strings.TrimSpace(s.cfg.AuthToken)
-		if expected != "" {
-			got := extractBearerOrAPIKey(r)
-			if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
-				writeError(w, http.StatusUnauthorized, "invalid_api_key", "invalid or missing API key")
-				return
-			}
+		if expected == "" {
+			writeError(w, http.StatusUnauthorized, "authentication_error", "server authentication token is not configured")
+			return
+		}
+		got := extractBearerOrAPIKey(r)
+		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+			writeError(w, http.StatusUnauthorized, "invalid_api_key", "invalid or missing API key")
+			return
 		}
 		next(w, r)
 	}
@@ -438,7 +440,7 @@ func (s *Server) executeTurn(
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
 	if len(trailingToolResults) > 0 {
-		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, trailingToolResults, cb); matched {
+		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, model.ModelID, trailingToolResults, cb); matched {
 			return res, err
 		}
 	}
