@@ -3,7 +3,11 @@ package openai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -126,8 +130,14 @@ func TestModelsAndAuthMiddleware(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
 		t.Fatal(err)
 	}
-	if len(list.Data) != 3 || list.Data[0].ID != "gemini-4-neon-high" || list.Data[1].ID != "gemini-4-neon" || list.Data[2].ID != "gemini-4-neon-xhigh" {
-		t.Fatalf("unexpected model list: %+v", list.Data)
+	gotIDs := make(map[string]bool, len(list.Data))
+	for _, m := range list.Data {
+		gotIDs[m.ID] = true
+	}
+	for _, want := range []string{"gemini-4-neon-high", "gemini-4-neon", "gemini-4-neon-1m", "gemini-4-neon-high-1m", "gemini-4-neon-xhigh", "gemini-4-neon-xhigh-1m"} {
+		if !gotIDs[want] {
+			t.Fatalf("missing model %q in /v1/models: %+v", want, list.Data)
+		}
 	}
 }
 
@@ -555,5 +565,167 @@ func TestAccountSwitchAndSystemPromptChangeSkipPausedStream(t *testing.T) {
 	}
 	if openCount != 6 {
 		t.Fatalf("expected changed tool schema to open fresh stream (6), got %d", openCount)
+	}
+}
+
+func makeTestPNGBase64(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.Set(x, y, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestVisionAnd1MContextForwarding(t *testing.T) {
+	var capturedRun *cursor.AgentRunRequest
+	var capturedMcpResult *cursor.McpResult
+	openCount := 0
+
+	opener := fakeOpener{
+		fn: func(_ context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+			openCount++
+			capturedRun = initial.RunRequest
+			fs := &fakeStream{
+				inCh: make(chan fakeRecv, 8),
+				onSend: func(msg *cursor.AgentClientMessage, ch chan fakeRecv) {
+					if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpResult != nil {
+						capturedMcpResult = msg.ExecClientMessage.McpResult
+						ch <- fakeRecv{msg: &cursor.AgentServerMessage{
+							InteractionUpdate: &cursor.InteractionUpdate{
+								TextDelta: &cursor.TextDeltaUpdate{Text: "Saw screenshot"},
+							},
+						}}
+						ch <- fakeRecv{msg: &cursor.AgentServerMessage{
+							InteractionUpdate: &cursor.InteractionUpdate{
+								TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 20, OutputTokens: 3},
+							},
+						}}
+					}
+				},
+			}
+			if openCount == 1 {
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						TextDelta: &cursor.TextDeltaUpdate{Text: "Red"},
+					},
+				}}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 20, OutputTokens: 2},
+					},
+				}}
+			} else if openCount == 2 {
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						ToolRequestsListed: &cursor.ToolRequestsListedUpdate{CallCount: 1},
+					},
+				}}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					ExecServerMessage: &cursor.ExecServerMessage{
+						ID:     1,
+						ExecID: "e-shot",
+						McpArgs: &cursor.McpArgs{
+							Name:       "copilot-screenshot",
+							ToolName:   "screenshot",
+							ToolCallID: "call_shot_1",
+							Args:       json.RawMessage(`{}`),
+						},
+					},
+				}}
+			}
+			return fs, nil
+		},
+	}
+
+	srv := newTestServer(t, "test-tok", opener)
+	pngB64 := makeTestPNGBase64(t, 16, 12)
+
+	// 1. User message with PNG data URI + 1M model + reasoning_effort
+	body := `{"model":"gemini-4-neon-1m","reasoning_effort":"xhigh","messages":[{"role":"user","content":[{"type":"text","text":"What color?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + pngB64 + `"}}]}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("vision+1m status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if capturedRun == nil || !capturedRun.RequestedModel.MaxMode || capturedRun.RequestedModel.ModelID != "gemini-4-neon-xhigh" {
+		t.Fatalf("expected 1M xhigh model, got %+v", capturedRun.RequestedModel)
+	}
+	if len(capturedRun.RequestedModel.Parameters) != 1 || capturedRun.RequestedModel.Parameters[0].ID != "context" || capturedRun.RequestedModel.Parameters[0].Value != "1m" {
+		t.Fatalf("expected context=1m parameter, got %+v", capturedRun.RequestedModel.Parameters)
+	}
+	imgs := capturedRun.Action.UserMessageAction.UserMessage.SelectedContext.SelectedImages
+	if len(imgs) != 1 || imgs[0].MimeType != "image/png" || imgs[0].Dimension == nil || imgs[0].Dimension.Width != 16 || imgs[0].Dimension.Height != 12 {
+		t.Fatalf("unexpected selected images: %+v", imgs)
+	}
+
+	// 2. Remote http(s) image URL must be rejected with HTTP 400 (SSRF protection)
+	badBody := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/pic.png"}}]}]}`
+	reqBad := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(badBody))
+	reqBad.Header.Set("Authorization", "Bearer test-tok")
+	recBad := httptest.NewRecorder()
+	srv.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for remote image URL, got %d", recBad.Code)
+	}
+
+	// 3. Tool result returning an inline image over hot continuation
+	turn1 := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":"take shot"}],"tools":[{"type":"function","function":{"name":"screenshot"}}]}`
+	reqT1 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(turn1))
+	reqT1.Header.Set("Authorization", "Bearer test-tok")
+	recT1 := httptest.NewRecorder()
+	srv.ServeHTTP(recT1, reqT1)
+	if recT1.Code != http.StatusOK {
+		t.Fatalf("tool turn1 failed: %d %s", recT1.Code, recT1.Body.String())
+	}
+
+	turn2 := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":"take shot"},{"role":"assistant","tool_calls":[{"id":"call_shot_1","type":"function","function":{"name":"screenshot","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_shot_1","content":[{"type":"text","text":"captured"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + pngB64 + `"}}]}],"tools":[{"type":"function","function":{"name":"screenshot"}}]}`
+	reqT2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(turn2))
+	reqT2.Header.Set("Authorization", "Bearer test-tok")
+	recT2 := httptest.NewRecorder()
+	srv.ServeHTTP(recT2, reqT2)
+	if recT2.Code != http.StatusOK {
+		t.Fatalf("tool turn2 failed: %d %s", recT2.Code, recT2.Body.String())
+	}
+	if capturedMcpResult == nil || capturedMcpResult.Success == nil || len(capturedMcpResult.Success.Content) != 2 || capturedMcpResult.Success.Content[1].Image == nil || capturedMcpResult.Success.Content[1].Image.MimeType != "image/png" {
+		t.Fatalf("expected tool result image forwarded as McpImageContent, got %+v", capturedMcpResult)
+	}
+
+	// 4. Aggregate image payload exceeding the Connect frame budget must fail with HTTP 400 before opening upstream
+	prevOpenCount := openCount
+	big10MiB := base64.StdEncoding.EncodeToString(make([]byte, 10<<20)) // ~13.3 MiB base64 each -> ~26.6 MiB total > 24 MiB cap
+	oversizeBody := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big10MiB + `"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big10MiB + `"}}]}]}`
+	reqOver := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(oversizeBody))
+	reqOver.Header.Set("Authorization", "Bearer test-tok")
+	recOver := httptest.NewRecorder()
+	srv.ServeHTTP(recOver, reqOver)
+	if recOver.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for aggregate oversized images, got %d: %s", recOver.Code, recOver.Body.String())
+	}
+	if openCount != prevOpenCount {
+		t.Fatalf("expected no upstream stream opened for oversized request, got delta=%d", openCount-prevOpenCount)
+	}
+
+	// 5. Escaped characters ('<' -> "\u003c") expanding beyond the 32 MiB Connect frame budget must also return HTTP 400
+	big13MiB := base64.StdEncoding.EncodeToString(make([]byte, 13<<20)) // ~17.3 MiB base64 (< 24 MiB cap)
+	escapedPrompt := strings.Repeat("<", 3<<20)                         // 3 MiB raw -> 18 MiB JSON-escaped (> 31 MiB total)
+	escapedBody := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":[{"type":"text","text":"` + escapedPrompt + `"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big13MiB + `"}}]}]}`
+	reqEsc := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(escapedBody))
+	reqEsc.Header.Set("Authorization", "Bearer test-tok")
+	recEsc := httptest.NewRecorder()
+	srv.ServeHTTP(recEsc, reqEsc)
+	if recEsc.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for JSON-escaped frame overflow, got %d: %s", recEsc.Code, recEsc.Body.String())
+	}
+	if openCount != prevOpenCount {
+		t.Fatalf("expected no upstream stream opened for escaped overflow, got delta=%d", openCount-prevOpenCount)
 	}
 }

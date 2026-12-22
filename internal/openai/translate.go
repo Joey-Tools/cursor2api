@@ -1,35 +1,49 @@
 package openai
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"strings"
 
 	"github.com/Joey-Tools/cursor2api/pkg/cursor"
 )
 
+const (
+	// Keep aggregate base64 image payloads plus prompt/tools comfortably within cursor.MaxConnectFrameBytes (32 MiB).
+	maxImageBytesPerItem         = 18 << 20 // 18 MiB decoded (~24 MiB base64)
+	maxAggregateImageBase64Bytes = 24 << 20 // 24 MiB total base64 across all images in a request
+	maxRequestFrameBudgetBytes   = cursor.MaxConnectFrameBytes - (1 << 20)
+	maxImagesPerRequest          = 16
+)
+
 type contentPart struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	ImageURL *struct {
-		URL string `json:"url,omitempty"`
-	} `json:"image_url,omitempty"`
+	Type     string          `json:"type"`
+	Text     string          `json:"text,omitempty"`
+	ImageURL json.RawMessage `json:"image_url,omitempty"`
 }
 
-// ExtractMessageText extracts plain text from an OpenAI message content field
-// (which may be null, a JSON string, or an array of content parts).
-func ExtractMessageText(raw json.RawMessage) string {
+// ExtractMessageContent extracts plain text and any inline base64 data-URI images
+// from an OpenAI message content field (null, JSON string, or array of content parts).
+func ExtractMessageContent(raw json.RawMessage) (string, []cursor.ImageAttachment, error) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" || trimmed == "null" {
-		return ""
+		return "", nil, nil
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		return s, nil, nil
 	}
 	var parts []contentPart
 	if json.Unmarshal(raw, &parts) == nil {
 		var b strings.Builder
+		var images []cursor.ImageAttachment
 		for _, p := range parts {
 			switch p.Type {
 			case "text", "input_text", "output_text":
@@ -39,43 +53,203 @@ func ExtractMessageText(raw json.RawMessage) string {
 					}
 					b.WriteString(p.Text)
 				}
-			case "image_url":
-				if b.Len() > 0 {
-					b.WriteString("\n")
+			case "image_url", "input_image":
+				urlStr, err := extractImageURLString(p.ImageURL)
+				if err != nil {
+					return "", nil, err
 				}
-				b.WriteString("[image attachment omitted]")
+				img, err := parseDataURIImage(urlStr)
+				if err != nil {
+					return "", nil, err
+				}
+				images = append(images, img)
 			}
 		}
-		return b.String()
+		return b.String(), images, nil
 	}
-	return trimmed
+	return trimmed, nil, nil
+}
+
+// ExtractMessageText extracts plain text from an OpenAI message content field.
+func ExtractMessageText(raw json.RawMessage) string {
+	txt, _, err := ExtractMessageContent(raw)
+	if err != nil {
+		return strings.TrimSpace(string(raw))
+	}
+	return txt
+}
+
+func extractImageURLString(raw json.RawMessage) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", fmt.Errorf("image_url part is missing url")
+	}
+	var direct string
+	if json.Unmarshal(raw, &direct) == nil {
+		return strings.TrimSpace(direct), nil
+	}
+	var obj struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return "", fmt.Errorf("invalid image_url object: %w", err)
+	}
+	return strings.TrimSpace(obj.URL), nil
+}
+
+func parseDataURIImage(uri string) (cursor.ImageAttachment, error) {
+	if uri == "" {
+		return cursor.ImageAttachment{}, fmt.Errorf("image_url.url must not be empty")
+	}
+	if !strings.HasPrefix(uri, "data:") {
+		return cursor.ImageAttachment{}, fmt.Errorf("only base64 data:image/{png,jpeg,gif,webp} URIs are supported for image_url (remote URLs are disabled)")
+	}
+	comma := strings.IndexByte(uri, ',')
+	if comma < 0 {
+		return cursor.ImageAttachment{}, fmt.Errorf("invalid data URI in image_url: missing comma separator")
+	}
+	meta := uri[len("data:"):comma]
+	b64Payload := strings.TrimSpace(uri[comma+1:])
+
+	metaParts := strings.Split(meta, ";")
+	mimeType := strings.ToLower(strings.TrimSpace(metaParts[0]))
+	if mimeType == "image/jpg" {
+		mimeType = "image/jpeg"
+	}
+	switch mimeType {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+	default:
+		return cursor.ImageAttachment{}, fmt.Errorf("unsupported image MIME type %q (allowed: image/png, image/jpeg, image/gif, image/webp)", mimeType)
+	}
+	isBase64 := false
+	for _, flag := range metaParts[1:] {
+		if strings.EqualFold(strings.TrimSpace(flag), "base64") {
+			isBase64 = true
+			break
+		}
+	}
+	if !isBase64 {
+		return cursor.ImageAttachment{}, fmt.Errorf("image_url data URI must be base64-encoded")
+	}
+	if b64Payload == "" {
+		return cursor.ImageAttachment{}, fmt.Errorf("image_url base64 payload is empty")
+	}
+
+	// Strip optional whitespace inside base64 payload before decoding.
+	cleanB64 := strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
+			return -1
+		}
+		return r
+	}, b64Payload)
+
+	if base64.StdEncoding.DecodedLen(len(cleanB64)) > maxImageBytesPerItem+4 {
+		return cursor.ImageAttachment{}, fmt.Errorf("image exceeds maximum decoded size of %d bytes", maxImageBytesPerItem)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(cleanB64)
+	if err != nil {
+		decoded, err = base64.RawStdEncoding.DecodeString(cleanB64)
+		if err != nil {
+			return cursor.ImageAttachment{}, fmt.Errorf("invalid base64 image data: %w", err)
+		}
+	}
+	if len(decoded) == 0 {
+		return cursor.ImageAttachment{}, fmt.Errorf("decoded image data is empty")
+	}
+	if len(decoded) > maxImageBytesPerItem {
+		return cursor.ImageAttachment{}, fmt.Errorf("image exceeds maximum decoded size of %d bytes", maxImageBytesPerItem)
+	}
+
+	w, h := decodeImageDimensions(mimeType, decoded)
+	return cursor.ImageAttachment{
+		DataBase64: base64.StdEncoding.EncodeToString(decoded),
+		MimeType:   mimeType,
+		Width:      w,
+		Height:     h,
+	}, nil
+}
+
+func decodeImageDimensions(mimeType string, data []byte) (int, int) {
+	if mimeType == "image/webp" {
+		return decodeWebPDimensions(data)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return 0, 0
+	}
+	return cfg.Width, cfg.Height
+}
+
+func decodeWebPDimensions(data []byte) (int, int) {
+	if len(data) < 30 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return 0, 0
+	}
+	switch string(data[12:16]) {
+	case "VP8X":
+		if len(data) >= 30 {
+			w := 1 + (int(data[24]) | (int(data[25]) << 8) | (int(data[26]) << 16))
+			h := 1 + (int(data[27]) | (int(data[28]) << 8) | (int(data[29]) << 16))
+			return w, h
+		}
+	case "VP8 ":
+		if len(data) >= 30 && data[23] == 0x9d && data[24] == 0x01 && data[25] == 0x2a {
+			w := int(binary.LittleEndian.Uint16(data[26:28]) & 0x3fff)
+			h := int(binary.LittleEndian.Uint16(data[28:30]) & 0x3fff)
+			return w, h
+		}
+	case "VP8L":
+		if len(data) >= 25 && data[20] == 0x2f {
+			bits := binary.LittleEndian.Uint32(data[21:25])
+			w := int(bits&0x3fff) + 1
+			h := int((bits>>14)&0x3fff) + 1
+			return w, h
+		}
+	}
+	return 0, 0
 }
 
 // ExtractTrailingToolResults checks whether messages end with one or more role="tool"
 // results responding to a preceding assistant tool_calls turn.
-func ExtractTrailingToolResults(messages []ChatMessage) []cursor.ToolResult {
+func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, error) {
 	if len(messages) == 0 {
-		return nil
+		return nil, nil
 	}
 	idx := len(messages) - 1
 	for idx >= 0 && strings.EqualFold(messages[idx].Role, "tool") {
 		idx--
 	}
 	if idx == len(messages)-1 {
-		return nil
+		return nil, nil
 	}
 	var out []cursor.ToolResult
+	totalImages := 0
+	totalImageB64 := 0
 	for i := idx + 1; i < len(messages); i++ {
 		m := messages[i]
 		if m.ToolCallID == "" {
 			continue
 		}
+		txt, imgs, err := ExtractMessageContent(m.Content)
+		if err != nil {
+			return nil, err
+		}
+		totalImages += len(imgs)
+		if totalImages > maxImagesPerRequest {
+			return nil, fmt.Errorf("too many images in tool results (max %d)", maxImagesPerRequest)
+		}
+		for _, img := range imgs {
+			totalImageB64 += len(img.DataBase64)
+		}
+		if totalImageB64 > maxAggregateImageBase64Bytes || jsonEncodedLen(txt)+totalImageB64 > maxRequestFrameBudgetBytes {
+			return nil, fmt.Errorf("aggregate tool result payload exceeds %d-byte upstream frame budget", maxRequestFrameBudgetBytes)
+		}
 		out = append(out, cursor.ToolResult{
 			ToolCallID: m.ToolCallID,
-			Content:    ExtractMessageText(m.Content),
+			Content:    txt,
+			Images:     imgs,
 		})
 	}
-	return out
+	return out, nil
 }
 
 // BuildCursorTools converts OpenAI function tool declarations into Cursor McpToolDefinitions.
@@ -180,18 +354,23 @@ func ApplyToolChoice(tools []cursor.McpToolDefinition, directive ToolChoiceDirec
 }
 
 // BuildPrompts separates OpenAI system/developer messages (plus tool execution rule)
-// from the user/conversation prompt text. SessionManager decides per account whether
-// to pass systemPrompt natively via AgentRunRequest.customSystemPrompt or fall back
-// to embedding it in UserMessage.text.
-func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition, extraToolInstruction ...string) (systemPrompt string, userPrompt string) {
+// from the user/conversation prompt text and collects validated inline images.
+func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition, extraToolInstruction ...string) (systemPrompt string, userPrompt string, images []cursor.ImageAttachment, err error) {
 	var sysParts []string
 	var convParts []ChatMessage
 
 	for _, m := range messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		if role == "system" || role == "developer" {
-			if txt := strings.TrimSpace(ExtractMessageText(m.Content)); txt != "" {
-				sysParts = append(sysParts, txt)
+			txt, sysImgs, parseErr := ExtractMessageContent(m.Content)
+			if parseErr != nil {
+				return "", "", nil, parseErr
+			}
+			if len(sysImgs) > 0 {
+				return "", "", nil, fmt.Errorf("images are not supported in %s messages", role)
+			}
+			if trimmed := strings.TrimSpace(txt); trimmed != "" {
+				sysParts = append(sysParts, trimmed)
 			}
 			continue
 		}
@@ -219,7 +398,14 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 
 	// Single plain user turn: pass cleanly without synthetic transcript tags.
 	if len(convParts) == 1 && strings.EqualFold(convParts[0].Role, "user") {
-		return systemPrompt, ExtractMessageText(convParts[0].Content)
+		txt, imgs, parseErr := ExtractMessageContent(convParts[0].Content)
+		if parseErr != nil {
+			return "", "", nil, parseErr
+		}
+		if err := validateAggregatePayloadBudget(systemPrompt, txt, imgs, cursorTools); err != nil {
+			return "", "", nil, err
+		}
+		return systemPrompt, txt, imgs, nil
 	}
 
 	var b strings.Builder
@@ -228,7 +414,29 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 			b.WriteString("\n\n")
 		}
 		role := strings.ToLower(strings.TrimSpace(m.Role))
-		text := ExtractMessageText(m.Content)
+		text, imgs, parseErr := ExtractMessageContent(m.Content)
+		if parseErr != nil {
+			return "", "", nil, parseErr
+		}
+		if len(images)+len(imgs) > maxImagesPerRequest {
+			return "", "", nil, fmt.Errorf("too many images in request (max %d)", maxImagesPerRequest)
+		}
+		imgRefs := make([]string, 0, len(imgs))
+		for _, img := range imgs {
+			idx := len(images) + 1
+			if img.Filename == "" {
+				img.Filename = fmt.Sprintf("image-%d", idx)
+			}
+			images = append(images, img)
+			imgRefs = append(imgRefs, fmt.Sprintf("[attached image #%d]", idx))
+		}
+		if len(imgRefs) > 0 {
+			if text != "" {
+				text += "\n"
+			}
+			text += strings.Join(imgRefs, " ")
+		}
+
 		switch role {
 		case "user":
 			b.WriteString("<user>\n")
@@ -254,7 +462,52 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 			b.WriteString(fmt.Sprintf("<%s>\n%s\n</%s>", role, text, role))
 		}
 	}
-	return systemPrompt, b.String()
+	userPrompt = b.String()
+	if err := validateAggregatePayloadBudget(systemPrompt, userPrompt, images, cursorTools); err != nil {
+		return "", "", nil, err
+	}
+	return systemPrompt, userPrompt, images, nil
+}
+
+func validateAggregatePayloadBudget(systemPrompt, userPrompt string, images []cursor.ImageAttachment, tools []cursor.McpToolDefinition) error {
+	if len(images) > maxImagesPerRequest {
+		return fmt.Errorf("too many images in request (max %d)", maxImagesPerRequest)
+	}
+	totalImageB64 := 0
+	for _, img := range images {
+		totalImageB64 += len(img.DataBase64)
+	}
+	if totalImageB64 > maxAggregateImageBase64Bytes {
+		return fmt.Errorf("aggregate base64 image size (%d bytes) exceeds maximum %d bytes allowed in a single upstream frame", totalImageB64, maxAggregateImageBase64Bytes)
+	}
+	toolsBytes := 0
+	if len(tools) > 0 {
+		if raw, err := json.Marshal(tools); err == nil {
+			// Sent in both RequestContext.Tools and AgentRunRequest.McpTools.
+			toolsBytes = len(raw) * 2
+		}
+	}
+	// Measure actual JSON-encoded prompt lengths (accounting for HTML/unicode escaping such as '<' -> "\u003c")
+	// for both native customSystemPrompt and embedded-fallback representations.
+	nativePromptBytes := jsonEncodedLen(systemPrompt) + jsonEncodedLen(userPrompt)
+	embeddedPromptBytes := jsonEncodedLen(cursor.EmbedSystemPrompt(systemPrompt, userPrompt))
+	promptBytes := max(nativePromptBytes, embeddedPromptBytes)
+	estimatedFrame := promptBytes + totalImageB64 + toolsBytes
+	if estimatedFrame > maxRequestFrameBudgetBytes {
+		return fmt.Errorf("aggregate request payload (%d bytes after JSON encoding) exceeds maximum %d-byte upstream frame budget", estimatedFrame, maxRequestFrameBudgetBytes)
+	}
+	return nil
+}
+
+func jsonEncodedLen(s string) int {
+	if s == "" {
+		return 0
+	}
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return len(s) * 6
+	}
+	return len(raw)
 }
 
 // ConvertToolCalls maps Cursor MCP tool call requests to OpenAI ToolCall items.

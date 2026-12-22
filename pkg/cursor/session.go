@@ -37,10 +37,20 @@ type ToolCallRequest struct {
 	ArgumentsJSON string
 }
 
+// ImageAttachment carries a validated base64-encoded image for user or tool messages.
+type ImageAttachment struct {
+	DataBase64 string
+	MimeType   string
+	Width      int
+	Height     int
+	Filename   string
+}
+
 // ToolResult carries the caller's tool execution output back into a paused Cursor stream.
 type ToolResult struct {
 	ToolCallID string
 	Content    string
+	Images     []ImageAttachment
 	IsError    bool
 }
 
@@ -74,6 +84,7 @@ type RunTurnInput struct {
 	Model           UsableModel
 	SystemPrompt    string
 	UserText        string
+	Images          []ImageAttachment
 	Tools           []McpToolDefinition
 	WorkspacePaths  []string
 	ConversationID  string
@@ -83,7 +94,7 @@ type RunTurnInput struct {
 // ContinueInput specifies the matching context and tool outputs for resuming a paused stream.
 type ContinueInput struct {
 	AccountKey      string
-	ModelID         string
+	Model           UsableModel
 	SystemPrompt    string
 	Tools           []McpToolDefinition
 	MaxOutputTokens int
@@ -104,7 +115,7 @@ type SessionManager struct {
 type pausedSession struct {
 	id               string
 	accountKey       string
-	modelID          string
+	modelFingerprint string
 	systemPromptHash string
 	toolsHash        string
 	stream           Stream
@@ -283,15 +294,37 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 		customSystemPrompt = ""
 	}
 
+	userMsg := &UserMessage{
+		Text:      userText,
+		MessageID: newUUID(),
+		Mode:      mode,
+	}
+	if len(input.Images) > 0 {
+		selected := make([]SelectedImage, 0, len(input.Images))
+		for i, img := range input.Images {
+			filename := img.Filename
+			if filename == "" {
+				filename = fmt.Sprintf("image-%d%s", i+1, extensionForMime(img.MimeType))
+			}
+			si := SelectedImage{
+				Data:     img.DataBase64,
+				UUID:     newUUID(),
+				Path:     filename,
+				MimeType: img.MimeType,
+			}
+			if img.Width > 0 && img.Height > 0 {
+				si.Dimension = &ImageDimension{Width: img.Width, Height: img.Height}
+			}
+			selected = append(selected, si)
+		}
+		userMsg.SelectedContext = &SelectedContext{SelectedImages: selected}
+	}
+
 	runReq := &AgentRunRequest{
 		ConversationState: map[string]any{},
 		Action: &ConversationAction{
 			UserMessageAction: &UserMessageAction{
-				UserMessage: &UserMessage{
-					Text:      userText,
-					MessageID: newUUID(),
-					Mode:      mode,
-				},
+				UserMessage:    userMsg,
 				RequestContext: reqCtx,
 			},
 		},
@@ -303,11 +336,13 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 			MaxMode:          input.Model.MaxMode,
 		},
 		RequestedModel: &RequestedModel{
-			ModelID: input.Model.ModelID,
-			MaxMode: input.Model.MaxMode,
+			ModelID:    input.Model.ModelID,
+			MaxMode:    input.Model.MaxMode,
+			Parameters: input.Model.Parameters,
 		},
-		ConversationID:     convID,
-		CustomSystemPrompt: customSystemPrompt,
+		ConversationID:             convID,
+		CustomSystemPrompt:         customSystemPrompt,
+		ClientSupportsInlineImages: true,
 	}
 	if len(input.Tools) > 0 {
 		runReq.McpTools = &McpTools{McpTools: input.Tools}
@@ -336,7 +371,7 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 	ps := &pausedSession{
 		id:               convID,
 		accountKey:       input.AccountKey,
-		modelID:          input.Model.ModelID,
+		modelFingerprint: modelFingerprint(input.Model),
 		systemPromptHash: hashString(input.SystemPrompt),
 		toolsHash:        hashTools(input.Tools),
 		stream:           stream,
@@ -381,7 +416,7 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 	}
 
 	if ps.accountKey != in.AccountKey ||
-		(in.ModelID != "" && ps.modelID != "" && !strings.EqualFold(ps.modelID, in.ModelID)) ||
+		(in.Model.ModelID != "" && ps.modelFingerprint != modelFingerprint(in.Model)) ||
 		ps.systemPromptHash != hashString(in.SystemPrompt) ||
 		ps.toolsHash != hashTools(in.Tools) {
 		ps.close()
@@ -395,14 +430,26 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 		res, ok := byID[callID]
 		var reply *ExecClientMessage
 		if ok {
+			items := make([]McpToolResultContentItem, 0, 1+len(res.Images))
+			if res.Content != "" || len(res.Images) == 0 {
+				items = append(items, McpToolResultContentItem{
+					Text: &McpTextContent{Text: res.Content},
+				})
+			}
+			for _, img := range res.Images {
+				items = append(items, McpToolResultContentItem{
+					Image: &McpImageContent{
+						Data:     img.DataBase64,
+						MimeType: img.MimeType,
+					},
+				})
+			}
 			reply = &ExecClientMessage{
 				ID:     pending.ExecNumericID,
 				ExecID: pending.ExecID,
 				McpResult: &McpResult{
 					Success: &McpSuccess{
-						Content: []McpToolResultContentItem{
-							{Text: &McpTextContent{Text: res.Content}},
-						},
+						Content: items,
 						IsError: res.IsError,
 					},
 				},
@@ -995,4 +1042,46 @@ func hashTools(tools []McpToolDefinition) string {
 	raw, _ := json.Marshal(tools)
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func modelFingerprint(m UsableModel) string {
+	var b strings.Builder
+	b.WriteString(strings.ToLower(strings.TrimSpace(m.ModelID)))
+	if m.MaxMode {
+		b.WriteString("|max=1")
+	} else {
+		b.WriteString("|max=0")
+	}
+	if len(m.Parameters) > 0 {
+		params := make([]ModelParameterValue, len(m.Parameters))
+		copy(params, m.Parameters)
+		sort.Slice(params, func(i, j int) bool {
+			if params[i].ID == params[j].ID {
+				return params[i].Value < params[j].Value
+			}
+			return params[i].ID < params[j].ID
+		})
+		for _, p := range params {
+			b.WriteByte('|')
+			b.WriteString(p.ID)
+			b.WriteByte('=')
+			b.WriteString(p.Value)
+		}
+	}
+	return b.String()
+}
+
+func extensionForMime(mimeType string) string {
+	switch strings.ToLower(strings.TrimSpace(mimeType)) {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/gif":
+		return ".gif"
+	case "image/webp":
+		return ".webp"
+	default:
+		return ".bin"
+	}
 }
