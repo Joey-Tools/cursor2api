@@ -848,7 +848,10 @@ func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res To
 					Error: res.Content,
 				},
 			}
-		} else if res.Content == "" && len(res.Images) > 0 {
+		} else if len(res.Images) > 0 {
+			// ReadSuccess uses a protobuf oneof (content | data); when the client view
+			// result carries image bytes (even alongside descriptive text), send Data so
+			// the image is never silently discarded.
 			rr = &ReadResult{
 				Success: &ReadSuccess{
 					Path:         pending.BridgedPath,
@@ -858,20 +861,21 @@ func sendToolResultForPending(ps *pausedSession, pending ToolCallRequest, res To
 				},
 			}
 		} else {
-			lines := 0
-			if res.Content != "" {
-				lines = strings.Count(res.Content, "\n") + 1
+			rs := &ReadSuccess{
+				Path:         pending.BridgedPath,
+				Content:      res.Content,
+				RangeApplied: pending.BridgedRangeApplied,
+				Redacted:     isRedacted,
 			}
-			rr = &ReadResult{
-				Success: &ReadSuccess{
-					Path:         pending.BridgedPath,
-					Content:      res.Content,
-					TotalLines:   lines,
-					FileSize:     int64(len(res.Content)),
-					RangeApplied: pending.BridgedRangeApplied,
-					Redacted:     isRedacted,
-				},
+			// Only report whole-file line/byte counts when the read was not ranged;
+			// otherwise leave optional size metadata unset to avoid contradicting the slice.
+			if !pending.BridgedRangeApplied {
+				if res.Content != "" {
+					rs.TotalLines = strings.Count(res.Content, "\n") + 1
+				}
+				rs.FileSize = int64(len(res.Content))
 			}
+			rr = &ReadResult{Success: rs}
 		}
 		reply := &ExecClientMessage{
 			ID:     pending.ExecNumericID,
@@ -1470,9 +1474,37 @@ func toolSupportsParam(tool McpToolDefinition, param string) bool {
 	return ok
 }
 
+func toolSchemaMatches(tool McpToolDefinition, mustExist string, satisfied ...string) bool {
+	if strings.TrimSpace(tool.InputSchemaJSON) == "" {
+		return false
+	}
+	var schema struct {
+		Properties map[string]json.RawMessage `json:"properties"`
+		Required   []string                   `json:"required"`
+	}
+	if err := json.Unmarshal([]byte(tool.InputSchemaJSON), &schema); err != nil {
+		return false
+	}
+	if _, ok := schema.Properties[mustExist]; !ok {
+		return false
+	}
+	satSet := make(map[string]struct{}, len(satisfied))
+	for _, s := range satisfied {
+		if _, exists := schema.Properties[s]; exists {
+			satSet[s] = struct{}{}
+		}
+	}
+	for _, req := range schema.Required {
+		if _, ok := satSet[req]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func findBridgeableBashTool(tools []McpToolDefinition) (McpToolDefinition, bool) {
 	t, ok := findToolByName(tools, "bash")
-	if !ok || !toolSupportsParam(t, "command") {
+	if !ok || !toolSchemaMatches(t, "command", "command", "description", "mode") {
 		return McpToolDefinition{}, false
 	}
 	return t, true
@@ -1480,7 +1512,7 @@ func findBridgeableBashTool(tools []McpToolDefinition) (McpToolDefinition, bool)
 
 func findBridgeableViewTool(tools []McpToolDefinition) (McpToolDefinition, bool) {
 	t, ok := findToolByName(tools, "view")
-	if !ok || !toolSupportsParam(t, "path") {
+	if !ok || !toolSchemaMatches(t, "path", "path") {
 		return McpToolDefinition{}, false
 	}
 	return t, true
@@ -1518,7 +1550,7 @@ func tryBridgeShellExec(ex *ExecServerMessage, tools []McpToolDefinition, reqCtx
 	if reqCtx != nil && reqCtx.Env != nil && len(reqCtx.Env.WorkspacePaths) > 0 {
 		workspaceRoot = strings.TrimSpace(reqCtx.Env.WorkspacePaths[0])
 	}
-	if wd != "" && (workspaceRoot == "" || filepath.Clean(wd) != filepath.Clean(workspaceRoot)) {
+	if wd != "" {
 		cmd = fmt.Sprintf("cd %s && {\n%s\n}", shellSingleQuote(wd), sa.Command)
 	}
 

@@ -1175,13 +1175,13 @@ func TestShellStreamAndReadBridgingToCopilotTools(t *testing.T) {
 		t.Fatalf("unexpected second view call: %+v", res1.ToolCalls[1])
 	}
 
-	// Turn 2: Return both view results -> expect ReadResult.Success & RedactedReadResult.Success -> done.
+	// Turn 2: Return both view results (second includes BOTH text + image to ensure image is preserved) -> done.
 	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
 		Model: UsableModel{ModelID: "gemini-4-neon-high"},
 		Tools: tools,
 		Results: []ToolResult{
 			{ToolCallID: "call_read_1", Content: "line1\nline2"},
-			{ToolCallID: "call_rread_2", Content: "secret"},
+			{ToolCallID: "call_rread_2", Content: "Image preview attached", Images: []ImageAttachment{{DataBase64: "aW1n", MimeType: "image/png"}}},
 		},
 	}, TurnCallbacks{})
 	if err != nil || !matched || res2.FinishReason != "stop" || res2.Text != "bridged-done" {
@@ -1208,10 +1208,10 @@ func TestShellStreamAndReadBridgingToCopilotTools(t *testing.T) {
 					sawExit = true
 				}
 			}
-			if ec.ReadResult != nil && ec.ReadResult.Success != nil && ec.ReadResult.Success.Content == "line1\nline2" && ec.ReadResult.Success.RangeApplied {
+			if ec.ReadResult != nil && ec.ReadResult.Success != nil && ec.ReadResult.Success.Content == "line1\nline2" && ec.ReadResult.Success.RangeApplied && ec.ReadResult.Success.TotalLines == 0 && ec.ReadResult.Success.FileSize == 0 {
 				sawReadOK = true
 			}
-			if ec.RedactedReadResult != nil && ec.RedactedReadResult.Success != nil && ec.RedactedReadResult.Success.Content == "secret" && ec.RedactedReadResult.Success.Redacted {
+			if ec.RedactedReadResult != nil && ec.RedactedReadResult.Success != nil && ec.RedactedReadResult.Success.Data == "aW1n" && ec.RedactedReadResult.Success.Redacted {
 				sawRedactedOK = true
 			}
 		}
@@ -1376,5 +1376,53 @@ func TestHeartbeatOnlyStreamTriggersIdleStallTimeout(t *testing.T) {
 	}, TurnCallbacks{})
 	if !errors.Is(err, ErrStreamStalled) {
 		t.Fatalf("expected ErrStreamStalled on heartbeat-only stream, got %v", err)
+	}
+}
+
+func TestBridgeRespectsRequiredToolParamsAndExplicitWorkspaceRootWD(t *testing.T) {
+	// 1. Extra unsatisfied required parameter must disable bridging.
+	strictBash := []McpToolDefinition{{
+		Name:               "copilot-bash",
+		ProviderIdentifier: "copilot",
+		ToolName:           "bash",
+		InputSchemaJSON:    `{"type":"object","properties":{"command":{"type":"string"},"timeout":{"type":"number"}},"required":["command","timeout"]}`,
+	}}
+	if _, ok := findBridgeableBashTool(strictBash); ok {
+		t.Fatal("bash tool with unsatisfied required 'timeout' must not be bridgeable")
+	}
+
+	strictView := []McpToolDefinition{{
+		Name:               "copilot-view",
+		ProviderIdentifier: "copilot",
+		ToolName:           "view",
+		InputSchemaJSON:    `{"type":"object","properties":{"path":{"type":"string"},"encoding":{"type":"string"}},"required":["path","encoding"]}`,
+	}}
+	if _, ok := findBridgeableViewTool(strictView); ok {
+		t.Fatal("view tool with unsatisfied required 'encoding' must not be bridgeable")
+	}
+
+	// 2. Explicit workingDirectory equal to workspace root must still wrap cd.
+	copilotBash := []McpToolDefinition{{
+		Name:               "copilot-bash",
+		ProviderIdentifier: "copilot",
+		ToolName:           "bash",
+		InputSchemaJSON:    `{"type":"object","properties":{"command":{"type":"string"},"description":{"type":"string"}},"required":["command","description"]}`,
+	}}
+	reqCtx := &RequestContext{Env: &RequestContextEnv{WorkspacePaths: []string{"/tmp/ws"}}}
+	ex := &ExecServerMessage{
+		ID:              1,
+		ExecID:          "e1",
+		ShellStreamArgs: json.RawMessage(`{"command":"pwd","workingDirectory":"/tmp/ws","toolCallId":"call_wd_1"}`),
+	}
+	tc, ok := tryBridgeShellExec(ex, copilotBash, reqCtx)
+	if !ok {
+		t.Fatal("expected copilot bash to be bridgeable")
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(tc.ArgumentsJSON), &args); err != nil {
+		t.Fatal(err)
+	}
+	if cmd, _ := args["command"].(string); !bytes.Contains([]byte(cmd), []byte("cd '/tmp/ws'")) {
+		t.Fatalf("expected explicit workspace root workingDirectory to still wrap cd, got %q", cmd)
 	}
 }
