@@ -1,6 +1,7 @@
 package cursor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,6 +91,7 @@ type SessionManager struct {
 type pausedSession struct {
 	id        string
 	stream    Stream
+	cancel    context.CancelFunc
 	blobs     map[string]string
 	reqCtx    *RequestContext
 	tools     []McpToolDefinition
@@ -289,17 +291,30 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 		runReq.McpTools = &McpTools{McpTools: input.Tools}
 	}
 
-	// Use a detached context for the underlying stream so it can survive across
-	// tool-call HTTP turns if we pause waiting for tool results.
-	streamCtx := context.Background()
+	// Keep stream establishment cancellable by the caller's ctx, then unlink
+	// once OpenRunStream succeeds so an established stream can survive across
+	// tool-call pauses.
+	streamCtx, streamCancel := context.WithCancel(context.Background())
+	stopCancelLink := context.AfterFunc(ctx, streamCancel)
 	stream, err := m.opener.OpenRunStream(streamCtx, &AgentClientMessage{RunRequest: runReq})
+	stopCancelLink()
 	if err != nil {
+		streamCancel()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, err
+	}
+	if ctx.Err() != nil {
+		_ = stream.Close()
+		streamCancel()
+		return nil, ctx.Err()
 	}
 
 	ps := &pausedSession{
 		id:     convID,
 		stream: stream,
+		cancel: streamCancel,
 		blobs:  make(map[string]string),
 		reqCtx: reqCtx,
 		tools:  input.Tools,
@@ -386,6 +401,9 @@ func (ps *pausedSession) pumpRecv() {
 
 func (ps *pausedSession) close() {
 	ps.closeOnce.Do(func() {
+		if ps.cancel != nil {
+			ps.cancel()
+		}
 		_ = ps.stream.Close()
 	})
 }
@@ -462,6 +480,15 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 			if item.err != nil {
 				ps.close()
 				if errors.Is(item.err, io.EOF) {
+					if len(pendingBatch) > 0 {
+						return &TurnResult{
+							Text:         textBuf.String(),
+							Thinking:     thinkingBuf.String(),
+							ToolCalls:    pendingBatch,
+							Usage:        usage,
+							FinishReason: "tool_calls",
+						}, nil
+					}
 					return &TurnResult{
 						Text:         textBuf.String(),
 						Thinking:     thinkingBuf.String(),
@@ -537,12 +564,7 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 				}
 
 				if ex.McpArgs != nil {
-					argsJSON := "{}"
-					if len(ex.McpArgs.Args) > 0 {
-						if raw, err := json.Marshal(ex.McpArgs.Args); err == nil {
-							argsJSON = string(raw)
-						}
-					}
+					argsJSON := compactRawJSONObject(ex.McpArgs.Args)
 					callID := strings.TrimSpace(ex.McpArgs.ToolCallID)
 					if callID == "" {
 						callID = fmt.Sprintf("call_%s", newUUID())
@@ -787,4 +809,16 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func compactRawJSONObject(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "{}"
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err == nil {
+		return buf.String()
+	}
+	return string(trimmed)
 }

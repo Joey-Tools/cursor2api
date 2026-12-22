@@ -103,6 +103,114 @@ func TestTokenProviderReloadAndRefresh(t *testing.T) {
 	if tok != freshJWT || refreshedCalls != 1 {
 		t.Fatalf("got tok match=%v calls=%d, want true 1", tok == freshJWT, refreshedCalls)
 	}
+
+	// Status() and AccountKey() must NOT overwrite newer in-memory refreshed credentials
+	// with the older token still sitting in auth.json when PersistRefresh is false.
+	st := tp.Status(context.Background())
+	if st.Expired || !st.ExpiresAt.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("Status overwrote refreshed token: %+v", st)
+	}
+	tok2, err := tp.AccessToken(context.Background())
+	if err != nil || tok2 != freshJWT || refreshedCalls != 1 {
+		t.Fatalf("expected cached fresh token without re-refresh, got match=%v calls=%d err=%v", tok2 == freshJWT, refreshedCalls, err)
+	}
+}
+
+func TestFileCapabilityStoreReloadsExternalChanges(t *testing.T) {
+	capPath := filepath.Join(t.TempDir(), "capabilities.json")
+	daemonStore, err := NewFileCapabilityStore(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acct := "auth0|user_1@https://api2.cursor.sh"
+	if err := daemonStore.Set(acct, AccountCapabilities{CustomSystemPrompt: CapabilityFallback}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a separate CLI process running `capability reprobe` or `reset`.
+	cliStore, err := NewFileCapabilityStore(capPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cliStore.Set(acct, AccountCapabilities{CustomSystemPrompt: CapabilitySupported}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, ok := daemonStore.Get(acct)
+	if !ok || got.CustomSystemPrompt != CapabilitySupported {
+		t.Fatalf("daemon store did not reload external CLI update: ok=%v got=%+v", ok, got)
+	}
+
+	// External CLI delete must also be reflected and not clobbered by another account write.
+	if err := cliStore.Delete(acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := daemonStore.Get(acct); ok {
+		t.Fatalf("daemon store still returned deleted account capability")
+	}
+}
+
+func TestStartTurnHonorsCallerCancelDuringStreamEstablish(t *testing.T) {
+	opener := mockOpener{
+		open: func(ctx context.Context, _ *AgentClientMessage) (Stream, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+
+	_, err := sm.StartTurn(ctx, RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "hello",
+	}, TurnCallbacks{})
+	if err == nil {
+		t.Fatal("expected cancellation error while OpenRunStream stalled")
+	}
+}
+
+func TestSessionManagerPreservesBigIntPrecisionAndEOFPendingToolCalls(t *testing.T) {
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			// Emit an MCP tool call with a 64-bit integer > 2^53 and NO ToolRequestsListed,
+			// then immediately close with EOF before the sibling grace timer fires.
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     9,
+					ExecID: "exec-big",
+					McpArgs: &McpArgs{
+						Name:       "copilot-lookup",
+						ToolName:   "lookup",
+						ToolCallID: "call_big_1",
+						Args:       json.RawMessage(`{ "record_id": 9007199254740993 }`),
+					},
+				},
+			}}
+			ms.inCh <- recvItem{err: io.EOF}
+			return ms, nil
+		},
+	}
+	sm := NewSessionManager(opener, time.Minute)
+	defer sm.Close()
+
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "lookup",
+		Tools:    []McpToolDefinition{{Name: "copilot-lookup", ProviderIdentifier: "copilot", ToolName: "lookup"}},
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	if res.FinishReason != "tool_calls" || len(res.ToolCalls) != 1 {
+		t.Fatalf("expected pending tool call preserved on EOF, got %+v", res)
+	}
+	if res.ToolCalls[0].ArgumentsJSON != `{"record_id":9007199254740993}` {
+		t.Fatalf("big integer precision lost: got %q", res.ToolCalls[0].ArgumentsJSON)
+	}
 }
 
 func TestModelCatalogAliasResolution(t *testing.T) {
@@ -340,7 +448,7 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 								Name:       "copilot-get_weather",
 								ToolName:   "get_weather",
 								ToolCallID: "call_weather_1",
-								Args:       map[string]any{"city": "Tokyo"},
+								Args:       json.RawMessage(`{"city":"Tokyo"}`),
 							},
 						},
 					}}

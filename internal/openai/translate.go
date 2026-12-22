@@ -107,11 +107,81 @@ func BuildCursorTools(tools []Tool) []cursor.McpToolDefinition {
 	return out
 }
 
+// ToolChoiceDirective represents a validated OpenAI tool_choice parameter.
+type ToolChoiceDirective struct {
+	Mode         string // "auto", "none", "required", "function"
+	FunctionName string
+}
+
+// ParseToolChoice validates and normalizes an OpenAI tool_choice value.
+func ParseToolChoice(raw any) (ToolChoiceDirective, error) {
+	if raw == nil {
+		return ToolChoiceDirective{Mode: "auto"}, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "", "auto":
+			return ToolChoiceDirective{Mode: "auto"}, nil
+		case "none":
+			return ToolChoiceDirective{Mode: "none"}, nil
+		case "required":
+			return ToolChoiceDirective{Mode: "required"}, nil
+		default:
+			return ToolChoiceDirective{}, fmt.Errorf("unsupported tool_choice string %q", v)
+		}
+	case map[string]any:
+		t, _ := v["type"].(string)
+		if t != "function" {
+			return ToolChoiceDirective{}, fmt.Errorf("unsupported tool_choice type %q", t)
+		}
+		fnObj, ok := v["function"].(map[string]any)
+		if !ok {
+			return ToolChoiceDirective{}, fmt.Errorf("tool_choice.function must be an object with name")
+		}
+		name, _ := fnObj["name"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return ToolChoiceDirective{}, fmt.Errorf("tool_choice.function.name must not be empty")
+		}
+		return ToolChoiceDirective{Mode: "function", FunctionName: name}, nil
+	default:
+		return ToolChoiceDirective{}, fmt.Errorf("unsupported tool_choice value")
+	}
+}
+
+// ApplyToolChoice filters Cursor tools according to tool_choice and returns an
+// optional extra prompt constraint when the client requires a tool call.
+func ApplyToolChoice(tools []cursor.McpToolDefinition, directive ToolChoiceDirective) ([]cursor.McpToolDefinition, string, error) {
+	switch directive.Mode {
+	case "", "auto":
+		return tools, "", nil
+	case "none":
+		return nil, "", nil
+	case "required":
+		if len(tools) == 0 {
+			return nil, "", fmt.Errorf("tool_choice=\"required\" requires at least one tool")
+		}
+		return tools, "You MUST invoke at least one of the registered MCP tools before providing a final text response.", nil
+	case "function":
+		for _, t := range tools {
+			if t.ToolName == directive.FunctionName {
+				return []cursor.McpToolDefinition{t},
+					fmt.Sprintf("You MUST invoke the registered MCP tool %q before providing a final text response.", directive.FunctionName),
+					nil
+			}
+		}
+		return nil, "", fmt.Errorf("tool_choice requested unknown tool %q", directive.FunctionName)
+	default:
+		return nil, "", fmt.Errorf("unsupported tool_choice mode %q", directive.Mode)
+	}
+}
+
 // BuildPrompts separates OpenAI system/developer messages (plus tool execution rule)
 // from the user/conversation prompt text. SessionManager decides per account whether
 // to pass systemPrompt natively via AgentRunRequest.customSystemPrompt or fall back
 // to embedding it in UserMessage.text.
-func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition) (systemPrompt string, userPrompt string) {
+func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition, extraToolInstruction ...string) (systemPrompt string, userPrompt string) {
 	var sysParts []string
 	var convParts []ChatMessage
 
@@ -131,14 +201,16 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 		for _, t := range cursorTools {
 			names = append(names, t.ToolName)
 		}
-		sysParts = append(sysParts,
-			fmt.Sprintf(
-				"CRITICAL TOOL EXECUTION RULE: Built-in Cursor tools (shell, read, write, edit, delete, grep, ls, glob, fetch) are DISABLED in this environment. "+
-					"Whenever you need to invoke a tool, you MUST ONLY call the registered MCP tools under server '%s' (%s).",
-				cursor.DefaultMCPServerID,
-				strings.Join(names, ", "),
-			),
+		rule := fmt.Sprintf(
+			"CRITICAL TOOL EXECUTION RULE: Built-in Cursor tools (shell, read, write, edit, delete, grep, ls, glob, fetch) are DISABLED in this environment. "+
+				"Whenever you need to invoke a tool, you MUST ONLY call the registered MCP tools under server '%s' (%s).",
+			cursor.DefaultMCPServerID,
+			strings.Join(names, ", "),
 		)
+		if len(extraToolInstruction) > 0 && strings.TrimSpace(extraToolInstruction[0]) != "" {
+			rule += " " + strings.TrimSpace(extraToolInstruction[0])
+		}
+		sysParts = append(sysParts, rule)
 	}
 
 	systemPrompt = strings.Join(sysParts, "\n\n")

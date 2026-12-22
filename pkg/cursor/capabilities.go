@@ -58,12 +58,16 @@ type capabilitiesFileDoc struct {
 	Accounts map[string]AccountCapabilities `json:"accounts"`
 }
 
-// FileCapabilityStore persists per-account capabilities to a local JSON file.
+// FileCapabilityStore persists per-account capabilities to a local JSON file
+// and reloads external updates made by separate CLI processes.
 type FileCapabilityStore struct {
 	path string
 
-	mu       sync.RWMutex
+	mu       sync.Mutex
 	accounts map[string]AccountCapabilities
+	modTime  time.Time
+	size     int64
+	loaded   bool
 }
 
 // NewFileCapabilityStore loads (or initializes) a FileCapabilityStore at path.
@@ -87,8 +91,9 @@ func (s *FileCapabilityStore) Path() string {
 }
 
 func (s *FileCapabilityStore) Get(accountKey string) (AccountCapabilities, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadIfChangedLocked()
 	v, ok := s.accounts[accountKey]
 	return v, ok
 }
@@ -99,6 +104,7 @@ func (s *FileCapabilityStore) Set(accountKey string, caps AccountCapabilities) e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadIfChangedLocked()
 	s.accounts[accountKey] = caps
 	return s.saveLocked()
 }
@@ -106,6 +112,7 @@ func (s *FileCapabilityStore) Set(accountKey string, caps AccountCapabilities) e
 func (s *FileCapabilityStore) Delete(accountKey string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_ = s.reloadIfChangedLocked()
 	delete(s.accounts, accountKey)
 	return s.saveLocked()
 }
@@ -118,8 +125,9 @@ func (s *FileCapabilityStore) ResetAll() error {
 }
 
 func (s *FileCapabilityStore) List() map[string]AccountCapabilities {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.reloadIfChangedLocked()
 	out := make(map[string]AccountCapabilities, len(s.accounts))
 	for k, v := range s.accounts {
 		out[k] = v
@@ -127,21 +135,49 @@ func (s *FileCapabilityStore) List() map[string]AccountCapabilities {
 	return out
 }
 
+func (s *FileCapabilityStore) reloadIfChangedLocked() error {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if s.loaded {
+				s.accounts = make(map[string]AccountCapabilities)
+				s.modTime = time.Time{}
+				s.size = 0
+				s.loaded = false
+			}
+			return nil
+		}
+		return err
+	}
+	if s.loaded && info.ModTime().Equal(s.modTime) && info.Size() == s.size {
+		return nil
+	}
+	return s.loadLocked()
+}
+
 func (s *FileCapabilityStore) loadLocked() error {
+	info, err := os.Stat(s.path)
+	if err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
 		return err
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
+	next := make(map[string]AccountCapabilities)
+	if len(strings.TrimSpace(string(raw))) > 0 {
+		var doc capabilitiesFileDoc
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			return fmt.Errorf("parse capabilities file %q: %w", s.path, err)
+		}
+		if doc.Accounts != nil {
+			next = doc.Accounts
+		}
 	}
-	var doc capabilitiesFileDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return fmt.Errorf("parse capabilities file %q: %w", s.path, err)
-	}
-	if doc.Accounts != nil {
-		s.accounts = doc.Accounts
-	}
+	s.accounts = next
+	s.modTime = info.ModTime()
+	s.size = info.Size()
+	s.loaded = true
 	return nil
 }
 
@@ -163,7 +199,15 @@ func (s *FileCapabilityStore) saveLocked() error {
 	if err := os.WriteFile(tmp, out, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if info, err := os.Stat(s.path); err == nil {
+		s.modTime = info.ModTime()
+		s.size = info.Size()
+		s.loaded = true
+	}
+	return nil
 }
 
 // MemoryCapabilityStore is an in-memory CapabilityStore suitable for tests and ephemeral use.

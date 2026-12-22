@@ -158,7 +158,7 @@ func TestStreamingToolCallAndContinuation(t *testing.T) {
 						Name:       "copilot-calc",
 						ToolName:   "calc",
 						ToolCallID: "call_calc_1",
-						Args:       map[string]any{"expr": "6*7"},
+						Args:       json.RawMessage(`{"expr":"6*7"}`),
 					},
 				},
 			}}
@@ -215,5 +215,71 @@ func TestStreamingToolCallAndContinuation(t *testing.T) {
 	}
 	if resp2.Choices[0].Message.ReasoningContent != "Checking result." {
 		t.Fatalf("expected reasoning_content, got %q", resp2.Choices[0].Message.ReasoningContent)
+	}
+}
+
+func TestToolChoiceConstraints(t *testing.T) {
+	var lastReq *cursor.AgentRunRequest
+	opener := fakeOpener{
+		fn: func(_ context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+			lastReq = initial.RunRequest
+			fs := &fakeStream{inCh: make(chan fakeRecv, 4)}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TextDelta: &cursor.TextDeltaUpdate{Text: "ok"},
+				},
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 5, OutputTokens: 1},
+				},
+			}}
+			return fs, nil
+		},
+	}
+	srv := newTestServer(t, "", opener)
+
+	// tool_choice: "none" must strip upstream tools and run in Ask mode (mode=1)
+	bodyNone := `{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}],
+		"tool_choice": "none"
+	}`
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyNone)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tool_choice=none got %d: %s", rec.Code, rec.Body.String())
+	}
+	if lastReq.McpTools != nil || lastReq.Action.UserMessageAction.UserMessage.Mode != 1 {
+		t.Fatalf("expected no tools & Ask mode for tool_choice=none, got tools=%v mode=%d", lastReq.McpTools, lastReq.Action.UserMessageAction.UserMessage.Mode)
+	}
+
+	// tool_choice: specific function must filter upstream tools to ONLY that function
+	bodyFn := `{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tools": [{"type": "function", "function": {"name": "a"}}, {"type": "function", "function": {"name": "b"}}],
+		"tool_choice": {"type": "function", "function": {"name": "b"}}
+	}`
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyFn)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tool_choice=function got %d: %s", rec.Code, rec.Body.String())
+	}
+	if lastReq.McpTools == nil || len(lastReq.McpTools.McpTools) != 1 || lastReq.McpTools.McpTools[0].ToolName != "b" {
+		t.Fatalf("expected only tool 'b', got %+v", lastReq.McpTools)
+	}
+
+	// Unknown tool_choice must return 400
+	bodyBad := `{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "hi"}],
+		"tool_choice": "unsupported_mode"
+	}`
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(bodyBad)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid tool_choice, got %d", rec.Code)
 	}
 }

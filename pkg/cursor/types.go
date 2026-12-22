@@ -216,12 +216,12 @@ type ExecServerMessage struct {
 
 // McpArgs holds the structured invocation of a registered MCP tool.
 type McpArgs struct {
-	Name               string         `json:"name"`
-	Args               map[string]any `json:"args,omitempty"`
-	ToolCallID         string         `json:"toolCallId"`
-	ProviderIdentifier string         `json:"providerIdentifier,omitempty"`
-	ToolName           string         `json:"toolName"`
-	ServerIdentifier   string         `json:"serverIdentifier,omitempty"`
+	Name               string          `json:"name"`
+	Args               json.RawMessage `json:"args,omitempty"`
+	ToolCallID         string          `json:"toolCallId"`
+	ProviderIdentifier string          `json:"providerIdentifier,omitempty"`
+	ToolName           string          `json:"toolName"`
+	ServerIdentifier   string          `json:"serverIdentifier,omitempty"`
 }
 
 // ExecClientMessage replies to an ExecServerMessage.

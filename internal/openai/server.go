@@ -193,18 +193,27 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		responseModel = resolvedModel.ModelID
 	}
 
-	cursorTools := BuildCursorTools(req.Tools)
+	directive, err := ParseToolChoice(req.ToolChoice)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
+	cursorTools, toolConstraint, err := ApplyToolChoice(BuildCursorTools(req.Tools), directive)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	trailingToolResults := ExtractTrailingToolResults(req.Messages)
 
 	completionID := "chatcmpl-" + randomHex(12)
 	created := time.Now().Unix()
 
 	if req.Stream {
-		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, cursorTools, trailingToolResults)
+		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, cursorTools, toolConstraint, trailingToolResults)
 		return
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, trailingToolResults, cursor.TurnCallbacks{})
+	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, trailingToolResults, cursor.TurnCallbacks{})
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -249,6 +258,7 @@ func (s *Server) handleStreamingCompletion(
 	resolvedModel cursor.UsableModel,
 	req *ChatCompletionRequest,
 	cursorTools []cursor.McpToolDefinition,
+	toolConstraint string,
 	trailingToolResults []cursor.ToolResult,
 ) {
 	flusher, ok := w.(http.Flusher)
@@ -351,7 +361,7 @@ func (s *Server) handleStreamingCompletion(
 		},
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, trailingToolResults, cb)
+	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, trailingToolResults, cb)
 	if err != nil {
 		writeMu.Lock()
 		alreadyStarted := headersSent
@@ -423,6 +433,7 @@ func (s *Server) executeTurn(
 	model cursor.UsableModel,
 	messages []ChatMessage,
 	cursorTools []cursor.McpToolDefinition,
+	toolConstraint string,
 	trailingToolResults []cursor.ToolResult,
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
@@ -436,7 +447,7 @@ func (s *Server) executeTurn(
 	if s.cfg.AccountKeyFunc != nil {
 		accountKey = s.cfg.AccountKeyFunc(ctx)
 	}
-	sysPrompt, userPrompt := BuildPrompts(messages, cursorTools)
+	sysPrompt, userPrompt := BuildPrompts(messages, cursorTools, toolConstraint)
 	return s.cfg.Sessions.StartTurn(ctx, cursor.RunTurnInput{
 		AccountKey:     accountKey,
 		Model:          model,

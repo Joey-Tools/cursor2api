@@ -75,12 +75,16 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		tr := &http.Transport{
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: 15 * time.Second,
-			IdleConnTimeout:     90 * time.Second,
-			MaxIdleConnsPerHost: 16,
+		var tr *http.Transport
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = base.Clone()
+		} else {
+			tr = &http.Transport{Proxy: http.ProxyFromEnvironment}
 		}
+		tr.ForceAttemptHTTP2 = true
+		tr.TLSHandshakeTimeout = 15 * time.Second
+		tr.IdleConnTimeout = 90 * time.Second
+		tr.MaxIdleConnsPerHost = 16
 		httpClient = &http.Client{Transport: tr}
 	}
 	return &Client{

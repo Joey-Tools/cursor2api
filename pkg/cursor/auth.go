@@ -74,11 +74,14 @@ type TokenProvider struct {
 	httpClient *http.Client
 	now        func() time.Time
 
-	mu           sync.Mutex
-	source       string
-	accessToken  string
-	refreshToken string
-	expiresAt    time.Time
+	mu            sync.Mutex
+	source        string
+	accessToken   string
+	refreshToken  string
+	expiresAt     time.Time
+	diskModTime   time.Time
+	diskSize      int64
+	hasDiskLoaded bool
 }
 
 // DefaultAuthFilePath returns the default macOS/Unix Cursor CLI auth.json path.
@@ -203,9 +206,14 @@ func (p *TokenProvider) Status(_ context.Context) AuthStatus {
 	}
 
 	st.Source = "auth_file"
-	if err := p.loadFromDiskLocked(); err != nil {
-		st.Error = err.Error()
-		return st
+	if p.accessToken == "" {
+		if err := p.loadFromDiskLocked(); err != nil {
+			st.Error = err.Error()
+			return st
+		}
+	} else {
+		// Opportunistically pick up external auth.json updates without clobbering newer in-memory refreshed tokens.
+		_ = p.loadFromDiskIfNewerLocked()
 	}
 	st.HasRefreshToken = p.refreshToken != ""
 	populateClaims(&st, p.accessToken, p.now())
@@ -233,6 +241,10 @@ func (p *TokenProvider) isExpiringLocked(exp time.Time) bool {
 }
 
 func (p *TokenProvider) loadFromDiskLocked() error {
+	info, err := os.Stat(p.cfg.AuthFile)
+	if err != nil {
+		return fmt.Errorf("read cursor auth file %q: %w", p.cfg.AuthFile, err)
+	}
 	raw, err := os.ReadFile(p.cfg.AuthFile)
 	if err != nil {
 		return fmt.Errorf("read cursor auth file %q: %w", p.cfg.AuthFile, err)
@@ -241,14 +253,41 @@ func (p *TokenProvider) loadFromDiskLocked() error {
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return fmt.Errorf("parse cursor auth file %q: %w", p.cfg.AuthFile, err)
 	}
-	if strings.TrimSpace(payload.AccessToken) == "" {
+	diskAccess := strings.TrimSpace(payload.AccessToken)
+	if diskAccess == "" {
 		return fmt.Errorf("cursor auth file %q contains empty accessToken", p.cfg.AuthFile)
 	}
+	diskRefresh := strings.TrimSpace(payload.RefreshToken)
+	diskExp := parseJWTExpiry(diskAccess)
+
+	// Never overwrite a newer in-memory refreshed token with stale credentials on disk
+	// (e.g. when PersistRefresh is false and auth.json still holds an earlier token).
+	if p.accessToken != "" && !p.expiresAt.IsZero() && !diskExp.IsZero() && !diskExp.After(p.expiresAt) {
+		p.diskModTime = info.ModTime()
+		p.diskSize = info.Size()
+		p.hasDiskLoaded = true
+		return nil
+	}
+
 	p.source = "auth_file"
-	p.accessToken = strings.TrimSpace(payload.AccessToken)
-	p.refreshToken = strings.TrimSpace(payload.RefreshToken)
-	p.expiresAt = parseJWTExpiry(p.accessToken)
+	p.accessToken = diskAccess
+	p.refreshToken = diskRefresh
+	p.expiresAt = diskExp
+	p.diskModTime = info.ModTime()
+	p.diskSize = info.Size()
+	p.hasDiskLoaded = true
 	return nil
+}
+
+func (p *TokenProvider) loadFromDiskIfNewerLocked() error {
+	info, err := os.Stat(p.cfg.AuthFile)
+	if err != nil {
+		return err
+	}
+	if p.hasDiskLoaded && info.ModTime().Equal(p.diskModTime) && info.Size() == p.diskSize {
+		return nil
+	}
+	return p.loadFromDiskLocked()
 }
 
 func (p *TokenProvider) refreshOAuthLocked(ctx context.Context) error {
