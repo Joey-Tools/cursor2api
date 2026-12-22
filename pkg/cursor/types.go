@@ -161,8 +161,12 @@ type InteractionUpdate struct {
 	ToolRequestsListed *ToolRequestsListedUpdate `json:"toolRequestsListed,omitempty"`
 	TurnEnded          *TurnEndedUpdate          `json:"turnEnded,omitempty"`
 	Heartbeat          *struct{}                 `json:"heartbeat,omitempty"`
-	TokenDelta         json.RawMessage           `json:"tokenDelta,omitempty"`
+	TokenDelta         *TokenDeltaUpdate         `json:"tokenDelta,omitempty"`
 	StepCompleted      json.RawMessage           `json:"stepCompleted,omitempty"`
+}
+
+type TokenDeltaUpdate struct {
+	Tokens FlexInt64 `json:"tokens,omitempty"`
 }
 
 type TextDeltaUpdate struct {

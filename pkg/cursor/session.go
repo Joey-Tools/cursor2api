@@ -68,13 +68,14 @@ type TurnResult struct {
 
 // RunTurnInput describes a fresh turn against Cursor AgentService/Run.
 type RunTurnInput struct {
-	AccountKey     string
-	Model          UsableModel
-	SystemPrompt   string
-	UserText       string
-	Tools          []McpToolDefinition
-	WorkspacePaths []string
-	ConversationID string
+	AccountKey      string
+	Model           UsableModel
+	SystemPrompt    string
+	UserText        string
+	Tools           []McpToolDefinition
+	WorkspacePaths  []string
+	ConversationID  string
+	MaxOutputTokens int
 }
 
 // SessionManager coordinates live Cursor turns and hot-paused tool-call continuations.
@@ -89,19 +90,20 @@ type SessionManager struct {
 }
 
 type pausedSession struct {
-	id        string
-	modelID   string
-	stream    Stream
-	cancel    context.CancelFunc
-	blobs     map[string]string
-	reqCtx    *RequestContext
-	tools     []McpToolDefinition
-	pending   map[string]ToolCallRequest // toolCallID -> request metadata
-	pausedAt  time.Time
-	keys      []string
-	recvCh    chan recvItem
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	id          string
+	modelID     string
+	stream      Stream
+	cancel      context.CancelFunc
+	blobs       map[string]string
+	reqCtx      *RequestContext
+	tools       []McpToolDefinition
+	pending     map[string]ToolCallRequest // toolCallID -> request metadata
+	pausedAt    time.Time
+	expireTimer *time.Timer
+	keys        []string
+	recvCh      chan recvItem
+	doneCh      chan struct{}
+	closeOnce   sync.Once
 }
 
 type recvItem struct {
@@ -144,6 +146,9 @@ func (m *SessionManager) Close() {
 	}
 	m.mu.Unlock()
 	for ps := range seen {
+		if ps.expireTimer != nil {
+			ps.expireTimer.Stop()
+		}
 		ps.close()
 	}
 }
@@ -326,13 +331,13 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 	}
 	go ps.pumpRecv()
 
-	return m.driveUntilPauseOrDone(ctx, ps, cb)
+	return m.driveUntilPauseOrDone(ctx, ps, input.MaxOutputTokens, cb)
 }
 
 // ContinueWithToolResults resumes a paused Cursor stream matching the given tool results
 // and requested modelID. Returns (nil, false, nil) if no matching live paused session exists
 // or if the caller switched models (caller should fall back to stateless StartTurn).
-func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID string, results []ToolResult, cb TurnCallbacks) (*TurnResult, bool, error) {
+func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID string, maxOutputTokens int, results []ToolResult, cb TurnCallbacks) (*TurnResult, bool, error) {
 	m.reapExpired()
 	if len(results) == 0 {
 		return nil, false, nil
@@ -405,7 +410,7 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID st
 	}
 	ps.pending = nil
 
-	res, err := m.driveUntilPauseOrDone(ctx, ps, cb)
+	res, err := m.driveUntilPauseOrDone(ctx, ps, maxOutputTokens, cb)
 	return res, true, err
 }
 
@@ -434,7 +439,7 @@ func (ps *pausedSession) close() {
 	})
 }
 
-func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSession, cb TurnCallbacks) (*TurnResult, error) {
+func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSession, maxOutputTokens int, cb TurnCallbacks) (*TurnResult, error) {
 	// Keep all synchronous upstream Send() writes cancellable by ctx during active
 	// driving, and unlink only when pausing the stream for a tool-call round-trip.
 	stopTurnCancel := context.AfterFunc(ctx, ps.close)
@@ -445,14 +450,17 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 	}()
 
 	var (
-		textBuf       strings.Builder
-		thinkingBuf   strings.Builder
-		usage         Usage
-		expectedCalls int
-		inlineHandled int
-		pendingBatch  []ToolCallRequest
-		graceTimer    *time.Timer
-		graceCh       <-chan time.Time
+		textBuf         strings.Builder
+		thinkingBuf     strings.Builder
+		usage           Usage
+		expectedCalls   int
+		inlineHandled   int
+		pendingBatch    []ToolCallRequest
+		graceTimer      *time.Timer
+		graceCh         <-chan time.Time
+		sawTokenDelta   bool
+		streamedTokens  int64
+		estimatedTokens int64
 	)
 
 	stopGrace := func() {
@@ -649,16 +657,70 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 
 			if msg.InteractionUpdate != nil {
 				u := msg.InteractionUpdate
+				if u.TokenDelta != nil && u.TokenDelta.Tokens > 0 {
+					sawTokenDelta = true
+					streamedTokens += int64(u.TokenDelta.Tokens)
+					if maxOutputTokens > 0 && streamedTokens >= int64(maxOutputTokens) && len(pendingBatch) == 0 {
+						usage.OutputTokens = streamedTokens
+						ps.close()
+						return &TurnResult{
+							Text:         textBuf.String(),
+							Thinking:     thinkingBuf.String(),
+							Usage:        usage,
+							FinishReason: "length",
+						}, nil
+					}
+				}
 				if u.TextDelta != nil && u.TextDelta.Text != "" {
-					textBuf.WriteString(u.TextDelta.Text)
-					if cb.OnTextDelta != nil {
-						cb.OnTextDelta(u.TextDelta.Text)
+					delta := u.TextDelta.Text
+					hitLimit := false
+					if maxOutputTokens > 0 && !sawTokenDelta {
+						remaining := int64(maxOutputTokens) - estimatedTokens
+						if remaining <= 0 {
+							delta = ""
+							hitLimit = true
+						} else if est := estimateTextTokens(delta); est >= remaining {
+							delta = truncateToEstimatedTokens(delta, remaining)
+							estimatedTokens = int64(maxOutputTokens)
+							hitLimit = true
+						} else {
+							estimatedTokens += est
+						}
+					}
+					if delta != "" {
+						textBuf.WriteString(delta)
+						if cb.OnTextDelta != nil {
+							cb.OnTextDelta(delta)
+						}
+					}
+					if hitLimit && len(pendingBatch) == 0 {
+						usage.OutputTokens = int64(maxOutputTokens)
+						ps.close()
+						return &TurnResult{
+							Text:         textBuf.String(),
+							Thinking:     thinkingBuf.String(),
+							Usage:        usage,
+							FinishReason: "length",
+						}, nil
 					}
 				}
 				if u.ThinkingDelta != nil && u.ThinkingDelta.Text != "" {
 					thinkingBuf.WriteString(u.ThinkingDelta.Text)
 					if cb.OnThinkingDelta != nil {
 						cb.OnThinkingDelta(u.ThinkingDelta.Text)
+					}
+					if maxOutputTokens > 0 && !sawTokenDelta {
+						estimatedTokens += estimateTextTokens(u.ThinkingDelta.Text)
+						if estimatedTokens >= int64(maxOutputTokens) && len(pendingBatch) == 0 {
+							usage.OutputTokens = estimatedTokens
+							ps.close()
+							return &TurnResult{
+								Text:         textBuf.String(),
+								Thinking:     thinkingBuf.String(),
+								Usage:        usage,
+								FinishReason: "length",
+							}, nil
+						}
 					}
 				}
 				if u.ToolRequestsListed != nil && u.ToolRequestsListed.CallCount > 0 {
@@ -673,12 +735,16 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						CacheWriteTokens: int64(u.TurnEnded.CacheWriteTokens),
 						ReasoningTokens:  int64(u.TurnEnded.ReasoningTokens),
 					}
+					finishReason := "stop"
+					if maxOutputTokens > 0 && usage.OutputTokens > int64(maxOutputTokens) {
+						finishReason = "length"
+					}
 					ps.close()
 					return &TurnResult{
 						Text:         textBuf.String(),
 						Thinking:     thinkingBuf.String(),
 						Usage:        usage,
-						FinishReason: "stop",
+						FinishReason: finishReason,
 					}, nil
 				}
 			}
@@ -750,7 +816,25 @@ func (m *SessionManager) storePaused(ps *pausedSession, batch []ToolCallRequest)
 	for _, k := range keys {
 		m.paused[k] = ps
 	}
+	ps.expireTimer = time.AfterFunc(m.pausedTTL, func() {
+		m.expirePaused(ps)
+	})
 	m.mu.Unlock()
+}
+
+func (m *SessionManager) expirePaused(ps *pausedSession) {
+	m.mu.Lock()
+	removed := false
+	for _, k := range ps.keys {
+		if m.paused[k] == ps {
+			delete(m.paused, k)
+			removed = true
+		}
+	}
+	m.mu.Unlock()
+	if removed {
+		ps.close()
+	}
 }
 
 func (m *SessionManager) claimPaused(ids []string) *pausedSession {
@@ -770,6 +854,10 @@ func (m *SessionManager) claimPaused(ids []string) *pausedSession {
 	}
 	if ps == nil {
 		return nil
+	}
+	if ps.expireTimer != nil {
+		ps.expireTimer.Stop()
+		ps.expireTimer = nil
 	}
 	for _, k := range ps.keys {
 		if m.paused[k] == ps {
@@ -860,4 +948,25 @@ func compactRawJSONObject(raw json.RawMessage) string {
 		return buf.String()
 	}
 	return string(trimmed)
+}
+
+func estimateTextTokens(s string) int64 {
+	runes := int64(len([]rune(s)))
+	if runes == 0 {
+		return 0
+	}
+	// Approximate ~4 runes per token, rounding up so every non-empty delta counts >= 1.
+	return (runes + 3) / 4
+}
+
+func truncateToEstimatedTokens(s string, maxTokens int64) string {
+	if maxTokens <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	maxRunes := int(maxTokens * 4)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
 }

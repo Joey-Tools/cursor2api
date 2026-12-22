@@ -380,3 +380,59 @@ func TestModelChangeDuringToolResultSkipsPausedStream(t *testing.T) {
 		t.Fatalf("expected fresh stream for switched model, got openedModels=%v", openedModels)
 	}
 }
+
+func TestMaxTokensEnforcementAndValidation(t *testing.T) {
+	opener := fakeOpener{
+		fn: func(_ context.Context, _ *cursor.AgentClientMessage) (cursor.Stream, error) {
+			fs := &fakeStream{inCh: make(chan fakeRecv, 8)}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TextDelta: &cursor.TextDeltaUpdate{Text: "one two three four five six seven eight"},
+				},
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 10, OutputTokens: 8},
+				},
+			}}
+			return fs, nil
+		},
+	}
+	srv := newTestServer(t, "test-tok", opener)
+
+	// Invalid max_tokens <= 0 -> 400
+	reqBad := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "count"}],
+		"max_tokens": 0
+	}`))
+	reqBad.Header.Set("Authorization", "Bearer test-tok")
+	recBad := httptest.NewRecorder()
+	srv.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("max_tokens=0 got %d, want 400", recBad.Code)
+	}
+
+	// max_completion_tokens: 1 must truncate output and return finish_reason="length"
+	reqLim := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{
+		"model": "gemini-4-neon",
+		"messages": [{"role": "user", "content": "count"}],
+		"max_completion_tokens": 1
+	}`))
+	reqLim.Header.Set("Authorization", "Bearer test-tok")
+	recLim := httptest.NewRecorder()
+	srv.ServeHTTP(recLim, reqLim)
+	if recLim.Code != http.StatusOK {
+		t.Fatalf("max_completion_tokens=1 got %d: %s", recLim.Code, recLim.Body.String())
+	}
+	var resp ChatCompletionResponse
+	if err := json.Unmarshal(recLim.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].FinishReason != "length" {
+		t.Fatalf("expected finish_reason=length, got %+v", resp.Choices)
+	}
+	if resp.Choices[0].Message.Content == nil || len(*resp.Choices[0].Message.Content) >= len("one two three four five six seven eight") {
+		t.Fatalf("expected truncated output, got %v", resp.Choices[0].Message.Content)
+	}
+}

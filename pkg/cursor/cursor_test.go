@@ -196,7 +196,7 @@ func TestContinueWithToolResultsHonorsCallerCancelAndUnblocksPump(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 
-	_, matched, err := sm.ContinueWithToolResults(ctx, "gemini-4-neon-high", []ToolResult{
+	_, matched, err := sm.ContinueWithToolResults(ctx, "gemini-4-neon-high", 0, []ToolResult{
 		{ToolCallID: "call_cancel_1", Content: "big output"},
 	}, TurnCallbacks{})
 	if !matched || err == nil {
@@ -219,6 +219,95 @@ func (c *cancelObservingStream) Close() error {
 		c.onClose()
 	}
 	return c.mockStream.Close()
+}
+
+func TestRunStreamCloseUnblocksBlockedSend(t *testing.T) {
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	cancelled := false
+	rs := &RunStream{
+		cancel: func() { cancelled = true },
+		pw:     pw,
+		body:   io.NopCloser(bytes.NewReader(nil)),
+	}
+
+	sendErrCh := make(chan error, 1)
+	go func() {
+		// Unread pipe causes Send() to block inside pw.Write while holding writeMu.
+		sendErrCh <- rs.Send(&AgentClientMessage{ClientHeartbeat: &struct{}{}})
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+
+	closeDone := make(chan struct{})
+	go func() {
+		_ = rs.Close()
+		close(closeDone)
+	}()
+
+	select {
+	case <-closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("Close() deadlocked while Send() was blocked on pipe write")
+	}
+	select {
+	case err := <-sendErrCh:
+		if err == nil {
+			t.Fatal("expected blocked Send() to fail after Close()")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("blocked Send() did not unblock after Close()")
+	}
+	if !cancelled {
+		t.Fatal("expected stream cancel to run")
+	}
+}
+
+func TestAbandonedPausedSessionExpiresWithoutTraffic(t *testing.T) {
+	closedCh := make(chan struct{})
+	var closeOnce sync.Once
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "e-exp",
+					McpArgs: &McpArgs{
+						Name:       "copilot-t1",
+						ToolName:   "t1",
+						ToolCallID: "call_abandon_1",
+						Args:       json.RawMessage(`{}`),
+					},
+				},
+			}}
+			return &cancelObservingStream{mockStream: ms, onClose: func() { closeOnce.Do(func() { close(closedCh) }) }}, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, 40*time.Millisecond)
+	defer sm.Close()
+
+	res, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "run",
+		Tools:    []McpToolDefinition{{Name: "copilot-t1", ProviderIdentifier: "copilot", ToolName: "t1"}},
+	}, TurnCallbacks{})
+	if err != nil || len(res.ToolCalls) != 1 {
+		t.Fatalf("StartTurn: res=%+v err=%v", res, err)
+	}
+
+	// Do NOT issue any further requests; timer must close the abandoned stream automatically.
+	select {
+	case <-closedCh:
+	case <-time.After(time.Second):
+		t.Fatal("abandoned paused stream did not expire automatically")
+	}
 }
 
 func TestFileCapabilityStoreReloadsExternalChanges(t *testing.T) {
@@ -618,7 +707,7 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 	}
 
 	var streamed bytes.Buffer
-	res2, matched, err := sm.ContinueWithToolResults(context.Background(), "gemini-4-neon-high", []ToolResult{
+	res2, matched, err := sm.ContinueWithToolResults(context.Background(), "gemini-4-neon-high", 0, []ToolResult{
 		{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`},
 	}, TurnCallbacks{
 		OnTextDelta: func(s string) { streamed.WriteString(s) },

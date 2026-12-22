@@ -205,17 +205,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	maxOutputTokens, err := resolveMaxOutputTokens(req.MaxTokens, req.MaxCompTokens)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	trailingToolResults := ExtractTrailingToolResults(req.Messages)
 
 	completionID := "chatcmpl-" + randomHex(12)
 	created := time.Now().Unix()
 
 	if req.Stream {
-		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, cursorTools, toolConstraint, trailingToolResults)
+		s.handleStreamingCompletion(w, r, completionID, created, responseModel, resolvedModel, &req, cursorTools, toolConstraint, maxOutputTokens, trailingToolResults)
 		return
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, trailingToolResults, cursor.TurnCallbacks{})
+	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, maxOutputTokens, trailingToolResults, cursor.TurnCallbacks{})
 	if err != nil {
 		writeUpstreamError(w, err)
 		return
@@ -261,6 +266,7 @@ func (s *Server) handleStreamingCompletion(
 	req *ChatCompletionRequest,
 	cursorTools []cursor.McpToolDefinition,
 	toolConstraint string,
+	maxOutputTokens int,
 	trailingToolResults []cursor.ToolResult,
 ) {
 	flusher, ok := w.(http.Flusher)
@@ -363,7 +369,7 @@ func (s *Server) handleStreamingCompletion(
 		},
 	}
 
-	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, trailingToolResults, cb)
+	result, err := s.executeTurn(r.Context(), resolvedModel, req.Messages, cursorTools, toolConstraint, maxOutputTokens, trailingToolResults, cb)
 	if err != nil {
 		writeMu.Lock()
 		alreadyStarted := headersSent
@@ -436,11 +442,12 @@ func (s *Server) executeTurn(
 	messages []ChatMessage,
 	cursorTools []cursor.McpToolDefinition,
 	toolConstraint string,
+	maxOutputTokens int,
 	trailingToolResults []cursor.ToolResult,
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
 	if len(trailingToolResults) > 0 {
-		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, model.ModelID, trailingToolResults, cb); matched {
+		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, model.ModelID, maxOutputTokens, trailingToolResults, cb); matched {
 			return res, err
 		}
 	}
@@ -451,13 +458,30 @@ func (s *Server) executeTurn(
 	}
 	sysPrompt, userPrompt := BuildPrompts(messages, cursorTools, toolConstraint)
 	return s.cfg.Sessions.StartTurn(ctx, cursor.RunTurnInput{
-		AccountKey:     accountKey,
-		Model:          model,
-		SystemPrompt:   sysPrompt,
-		UserText:       userPrompt,
-		Tools:          cursorTools,
-		WorkspacePaths: s.cfg.WorkspacePaths,
+		AccountKey:      accountKey,
+		Model:           model,
+		SystemPrompt:    sysPrompt,
+		UserText:        userPrompt,
+		Tools:           cursorTools,
+		WorkspacePaths:  s.cfg.WorkspacePaths,
+		MaxOutputTokens: maxOutputTokens,
 	}, cb)
+}
+
+func resolveMaxOutputTokens(maxTokens, maxCompTokens *int) (int, error) {
+	if maxCompTokens != nil {
+		if *maxCompTokens <= 0 {
+			return 0, fmt.Errorf("max_completion_tokens must be greater than 0")
+		}
+		return *maxCompTokens, nil
+	}
+	if maxTokens != nil {
+		if *maxTokens <= 0 {
+			return 0, fmt.Errorf("max_tokens must be greater than 0")
+		}
+		return *maxTokens, nil
+	}
+	return 0, nil
 }
 
 func writeUpstreamError(w http.ResponseWriter, err error) {

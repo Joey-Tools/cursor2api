@@ -321,12 +321,14 @@ func (s *RunStream) CloseSend() error {
 	return s.pw.Close()
 }
 
-// Close cancels the underlying HTTP/2 request and releases resources.
+// Close cancels the underlying HTTP/2 request, unblocks any concurrent Send(),
+// and releases resources without deadlocking on writeMu.
 func (s *RunStream) Close() error {
 	s.closeOnce.Do(func() {
-		_ = s.CloseSend()
 		s.cancel()
+		_ = s.pw.Close()
 		_ = s.body.Close()
+		_ = s.CloseSend()
 	})
 	return nil
 }
