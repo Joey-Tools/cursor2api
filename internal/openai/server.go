@@ -446,17 +446,24 @@ func (s *Server) executeTurn(
 	trailingToolResults []cursor.ToolResult,
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
-	if len(trailingToolResults) > 0 {
-		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, model.ModelID, maxOutputTokens, trailingToolResults, cb); matched {
-			return res, err
-		}
-	}
-
 	accountKey := ""
 	if s.cfg.AccountKeyFunc != nil {
 		accountKey = s.cfg.AccountKeyFunc(ctx)
 	}
 	sysPrompt, userPrompt := BuildPrompts(messages, cursorTools, toolConstraint)
+
+	if len(trailingToolResults) > 0 {
+		if res, matched, err := s.cfg.Sessions.ContinueWithToolResults(ctx, cursor.ContinueInput{
+			AccountKey:      accountKey,
+			ModelID:         model.ModelID,
+			SystemPrompt:    sysPrompt,
+			MaxOutputTokens: maxOutputTokens,
+			Results:         trailingToolResults,
+		}, cb); matched {
+			return res, err
+		}
+	}
+
 	return s.cfg.Sessions.StartTurn(ctx, cursor.RunTurnInput{
 		AccountKey:      accountKey,
 		Model:           model,

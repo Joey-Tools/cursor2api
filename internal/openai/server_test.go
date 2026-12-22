@@ -436,3 +436,93 @@ func TestMaxTokensEnforcementAndValidation(t *testing.T) {
 		t.Fatalf("expected truncated output, got %v", resp.Choices[0].Message.Content)
 	}
 }
+
+func TestAccountSwitchAndSystemPromptChangeSkipPausedStream(t *testing.T) {
+	openCount := 0
+	activeAccount := "acct-A"
+	opener := fakeOpener{
+		fn: func(_ context.Context, _ *cursor.AgentClientMessage) (cursor.Stream, error) {
+			openCount++
+			fs := &fakeStream{inCh: make(chan fakeRecv, 8)}
+			if openCount == 1 || openCount == 3 {
+				callID := "call_acct_1"
+				if openCount == 3 {
+					callID = "call_sys_1"
+				}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						ToolRequestsListed: &cursor.ToolRequestsListedUpdate{CallCount: 1},
+					},
+				}}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					ExecServerMessage: &cursor.ExecServerMessage{
+						ID:     1,
+						ExecID: "e1",
+						McpArgs: &cursor.McpArgs{
+							Name:       "copilot-calc",
+							ToolName:   "calc",
+							ToolCallID: callID,
+							Args:       json.RawMessage(`{}`),
+						},
+					},
+				}}
+			} else {
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						TextDelta: &cursor.TextDeltaUpdate{Text: "fresh-stream"},
+					},
+				}}
+				fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+					InteractionUpdate: &cursor.InteractionUpdate{
+						TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 10, OutputTokens: 2},
+					},
+				}}
+			}
+			return fs, nil
+		},
+	}
+
+	cat := cursor.NewModelCatalog(func(context.Context) ([]cursor.UsableModel, error) {
+		return []cursor.UsableModel{{ModelID: "gemini-4-neon-high", Aliases: []string{"gemini-4-neon"}}}, nil
+	}, time.Minute)
+	sm := cursor.NewSessionManager(opener, time.Minute)
+	t.Cleanup(sm.Close)
+	srv := NewServer(ServerConfig{
+		AuthToken:      "test-tok",
+		DefaultModel:   "gemini-4-neon-high",
+		Catalog:        cat,
+		Sessions:       sm,
+		AccountKeyFunc: func(context.Context) string { return activeAccount },
+	})
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer test-tok")
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Case 1: Account switches from acct-A to acct-B between tool call and tool result.
+	if rec := post(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"go"}],"tools":[{"type":"function","function":{"name":"calc"}}]}`); rec.Code != 200 {
+		t.Fatalf("case1 turn1: %d %s", rec.Code, rec.Body.String())
+	}
+	activeAccount = "acct-B"
+	if rec := post(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"go"},{"role":"assistant","tool_calls":[{"id":"call_acct_1","type":"function","function":{"name":"calc","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_acct_1","content":"ok"}],"tools":[{"type":"function","function":{"name":"calc"}}]}`); rec.Code != 200 {
+		t.Fatalf("case1 turn2: %d %s", rec.Code, rec.Body.String())
+	}
+	if openCount != 2 {
+		t.Fatalf("expected account switch to open fresh stream (2), got %d", openCount)
+	}
+
+	// Case 2: System message added/modified when submitting tool result.
+	if rec := post(`{"model":"gemini-4-neon","messages":[{"role":"user","content":"go2"}],"tools":[{"type":"function","function":{"name":"calc"}}]}`); rec.Code != 200 {
+		t.Fatalf("case2 turn1: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(`{"model":"gemini-4-neon","messages":[{"role":"system","content":"Reply in French."},{"role":"user","content":"go2"},{"role":"assistant","tool_calls":[{"id":"call_sys_1","type":"function","function":{"name":"calc","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_sys_1","content":"ok"}],"tools":[{"type":"function","function":{"name":"calc"}}]}`); rec.Code != 200 {
+		t.Fatalf("case2 turn2: %d %s", rec.Code, rec.Body.String())
+	}
+	if openCount != 4 {
+		t.Fatalf("expected changed system prompt to open fresh stream (4), got %d", openCount)
+	}
+}

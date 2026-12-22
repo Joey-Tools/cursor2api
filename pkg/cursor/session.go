@@ -3,6 +3,8 @@ package cursor
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -78,6 +80,15 @@ type RunTurnInput struct {
 	MaxOutputTokens int
 }
 
+// ContinueInput specifies the matching context and tool outputs for resuming a paused stream.
+type ContinueInput struct {
+	AccountKey      string
+	ModelID         string
+	SystemPrompt    string
+	MaxOutputTokens int
+	Results         []ToolResult
+}
+
 // SessionManager coordinates live Cursor turns and hot-paused tool-call continuations.
 type SessionManager struct {
 	opener    StreamOpener
@@ -90,20 +101,22 @@ type SessionManager struct {
 }
 
 type pausedSession struct {
-	id          string
-	modelID     string
-	stream      Stream
-	cancel      context.CancelFunc
-	blobs       map[string]string
-	reqCtx      *RequestContext
-	tools       []McpToolDefinition
-	pending     map[string]ToolCallRequest // toolCallID -> request metadata
-	pausedAt    time.Time
-	expireTimer *time.Timer
-	keys        []string
-	recvCh      chan recvItem
-	doneCh      chan struct{}
-	closeOnce   sync.Once
+	id               string
+	accountKey       string
+	modelID          string
+	systemPromptHash string
+	stream           Stream
+	cancel           context.CancelFunc
+	blobs            map[string]string
+	reqCtx           *RequestContext
+	tools            []McpToolDefinition
+	pending          map[string]ToolCallRequest // toolCallID -> request metadata
+	pausedAt         time.Time
+	expireTimer      *time.Timer
+	keys             []string
+	recvCh           chan recvItem
+	doneCh           chan struct{}
+	closeOnce        sync.Once
 }
 
 type recvItem struct {
@@ -319,33 +332,36 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 	}
 
 	ps := &pausedSession{
-		id:      convID,
-		modelID: input.Model.ModelID,
-		stream:  stream,
-		cancel:  streamCancel,
-		blobs:   make(map[string]string),
-		reqCtx:  reqCtx,
-		tools:   input.Tools,
-		recvCh:  make(chan recvItem, 32),
-		doneCh:  make(chan struct{}),
+		id:               convID,
+		accountKey:       input.AccountKey,
+		modelID:          input.Model.ModelID,
+		systemPromptHash: hashString(input.SystemPrompt),
+		stream:           stream,
+		cancel:           streamCancel,
+		blobs:            make(map[string]string),
+		reqCtx:           reqCtx,
+		tools:            input.Tools,
+		recvCh:           make(chan recvItem, 32),
+		doneCh:           make(chan struct{}),
 	}
 	go ps.pumpRecv()
 
 	return m.driveUntilPauseOrDone(ctx, ps, input.MaxOutputTokens, cb)
 }
 
-// ContinueWithToolResults resumes a paused Cursor stream matching the given tool results
-// and requested modelID. Returns (nil, false, nil) if no matching live paused session exists
-// or if the caller switched models (caller should fall back to stateless StartTurn).
-func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID string, maxOutputTokens int, results []ToolResult, cb TurnCallbacks) (*TurnResult, bool, error) {
+// ContinueWithToolResults resumes a paused Cursor stream matching the given tool results,
+// active account, model, and effective system instructions. Returns (nil, false, nil) if
+// no matching live paused session exists or if account/model/system prompt changed
+// (caller should fall back to stateless StartTurn).
+func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in ContinueInput, cb TurnCallbacks) (*TurnResult, bool, error) {
 	m.reapExpired()
-	if len(results) == 0 {
+	if len(in.Results) == 0 {
 		return nil, false, nil
 	}
 
-	ids := make([]string, 0, len(results))
-	byID := make(map[string]ToolResult, len(results))
-	for _, r := range results {
+	ids := make([]string, 0, len(in.Results))
+	byID := make(map[string]ToolResult, len(in.Results))
+	for _, r := range in.Results {
 		if r.ToolCallID == "" {
 			continue
 		}
@@ -361,7 +377,9 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID st
 		return nil, false, nil
 	}
 
-	if modelID != "" && ps.modelID != "" && !strings.EqualFold(ps.modelID, modelID) {
+	if ps.accountKey != in.AccountKey ||
+		(in.ModelID != "" && ps.modelID != "" && !strings.EqualFold(ps.modelID, in.ModelID)) ||
+		ps.systemPromptHash != hashString(in.SystemPrompt) {
 		ps.close()
 		return nil, false, nil
 	}
@@ -410,7 +428,7 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, modelID st
 	}
 	ps.pending = nil
 
-	res, err := m.driveUntilPauseOrDone(ctx, ps, maxOutputTokens, cb)
+	res, err := m.driveUntilPauseOrDone(ctx, ps, in.MaxOutputTokens, cb)
 	return res, true, err
 }
 
@@ -969,4 +987,9 @@ func truncateToEstimatedTokens(s string, maxTokens int64) string {
 		return s
 	}
 	return string(runes[:maxRunes])
+}
+
+func hashString(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }

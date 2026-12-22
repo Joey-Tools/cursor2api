@@ -196,8 +196,9 @@ func TestContinueWithToolResultsHonorsCallerCancelAndUnblocksPump(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 
-	_, matched, err := sm.ContinueWithToolResults(ctx, "gemini-4-neon-high", 0, []ToolResult{
-		{ToolCallID: "call_cancel_1", Content: "big output"},
+	_, matched, err := sm.ContinueWithToolResults(ctx, ContinueInput{
+		ModelID: "gemini-4-neon-high",
+		Results: []ToolResult{{ToolCallID: "call_cancel_1", Content: "big output"}},
 	}, TurnCallbacks{})
 	if !matched || err == nil {
 		t.Fatalf("expected cancelled continuation error, got matched=%v err=%v", matched, err)
@@ -707,8 +708,9 @@ func TestSessionManagerToolPauseAndContinuation(t *testing.T) {
 	}
 
 	var streamed bytes.Buffer
-	res2, matched, err := sm.ContinueWithToolResults(context.Background(), "gemini-4-neon-high", 0, []ToolResult{
-		{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`},
+	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		ModelID: "gemini-4-neon-high",
+		Results: []ToolResult{{ToolCallID: "call_weather_1", Content: `{"temp_c":22,"condition":"sunny"}`}},
 	}, TurnCallbacks{
 		OnTextDelta: func(s string) { streamed.WriteString(s) },
 	})
