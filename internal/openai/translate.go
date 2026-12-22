@@ -16,8 +16,11 @@ import (
 )
 
 const (
-	maxImageBytesPerItem = 20 << 20 // 20 MiB decoded per image
-	maxImagesPerRequest  = 16
+	// Keep aggregate base64 image payloads plus prompt/tools comfortably within cursor.MaxConnectFrameBytes (32 MiB).
+	maxImageBytesPerItem         = 18 << 20 // 18 MiB decoded (~24 MiB base64)
+	maxAggregateImageBase64Bytes = 24 << 20 // 24 MiB total base64 across all images in a request
+	maxRequestFrameBudgetBytes   = cursor.MaxConnectFrameBytes - (1 << 20)
+	maxImagesPerRequest          = 16
 )
 
 type contentPart struct {
@@ -220,6 +223,7 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 	}
 	var out []cursor.ToolResult
 	totalImages := 0
+	totalImageB64 := 0
 	for i := idx + 1; i < len(messages); i++ {
 		m := messages[i]
 		if m.ToolCallID == "" {
@@ -232,6 +236,12 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 		totalImages += len(imgs)
 		if totalImages > maxImagesPerRequest {
 			return nil, fmt.Errorf("too many images in tool results (max %d)", maxImagesPerRequest)
+		}
+		for _, img := range imgs {
+			totalImageB64 += len(img.DataBase64)
+		}
+		if totalImageB64 > maxAggregateImageBase64Bytes || len(txt)+totalImageB64 > maxRequestFrameBudgetBytes {
+			return nil, fmt.Errorf("aggregate tool result payload exceeds %d-byte upstream frame budget", maxRequestFrameBudgetBytes)
 		}
 		out = append(out, cursor.ToolResult{
 			ToolCallID: m.ToolCallID,
@@ -392,8 +402,8 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 		if parseErr != nil {
 			return "", "", nil, parseErr
 		}
-		if len(imgs) > maxImagesPerRequest {
-			return "", "", nil, fmt.Errorf("too many images in request (max %d)", maxImagesPerRequest)
+		if err := validateAggregatePayloadBudget(systemPrompt, txt, imgs, cursorTools); err != nil {
+			return "", "", nil, err
 		}
 		return systemPrompt, txt, imgs, nil
 	}
@@ -452,7 +462,36 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 			b.WriteString(fmt.Sprintf("<%s>\n%s\n</%s>", role, text, role))
 		}
 	}
-	return systemPrompt, b.String(), images, nil
+	userPrompt = b.String()
+	if err := validateAggregatePayloadBudget(systemPrompt, userPrompt, images, cursorTools); err != nil {
+		return "", "", nil, err
+	}
+	return systemPrompt, userPrompt, images, nil
+}
+
+func validateAggregatePayloadBudget(systemPrompt, userPrompt string, images []cursor.ImageAttachment, tools []cursor.McpToolDefinition) error {
+	if len(images) > maxImagesPerRequest {
+		return fmt.Errorf("too many images in request (max %d)", maxImagesPerRequest)
+	}
+	totalImageB64 := 0
+	for _, img := range images {
+		totalImageB64 += len(img.DataBase64)
+	}
+	if totalImageB64 > maxAggregateImageBase64Bytes {
+		return fmt.Errorf("aggregate base64 image size (%d bytes) exceeds maximum %d bytes allowed in a single upstream frame", totalImageB64, maxAggregateImageBase64Bytes)
+	}
+	toolsBytes := 0
+	if len(tools) > 0 {
+		if raw, err := json.Marshal(tools); err == nil {
+			// Sent in both RequestContext.Tools and AgentRunRequest.McpTools.
+			toolsBytes = len(raw) * 2
+		}
+	}
+	estimatedFrame := len(systemPrompt) + len(userPrompt) + totalImageB64 + toolsBytes
+	if estimatedFrame > maxRequestFrameBudgetBytes {
+		return fmt.Errorf("aggregate request payload (%d bytes) exceeds maximum %d-byte upstream frame budget", estimatedFrame, maxRequestFrameBudgetBytes)
+	}
+	return nil
 }
 
 // ConvertToolCalls maps Cursor MCP tool call requests to OpenAI ToolCall items.

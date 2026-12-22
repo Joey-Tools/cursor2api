@@ -698,4 +698,19 @@ func TestVisionAnd1MContextForwarding(t *testing.T) {
 	if capturedMcpResult == nil || capturedMcpResult.Success == nil || len(capturedMcpResult.Success.Content) != 2 || capturedMcpResult.Success.Content[1].Image == nil || capturedMcpResult.Success.Content[1].Image.MimeType != "image/png" {
 		t.Fatalf("expected tool result image forwarded as McpImageContent, got %+v", capturedMcpResult)
 	}
+
+	// 4. Aggregate image payload exceeding the Connect frame budget must fail with HTTP 400 before opening upstream
+	prevOpenCount := openCount
+	big10MiB := base64.StdEncoding.EncodeToString(make([]byte, 10<<20)) // ~13.3 MiB base64 each -> ~26.6 MiB total > 24 MiB cap
+	oversizeBody := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big10MiB + `"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + big10MiB + `"}}]}]}`
+	reqOver := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(oversizeBody))
+	reqOver.Header.Set("Authorization", "Bearer test-tok")
+	recOver := httptest.NewRecorder()
+	srv.ServeHTTP(recOver, reqOver)
+	if recOver.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for aggregate oversized images, got %d: %s", recOver.Code, recOver.Body.String())
+	}
+	if openCount != prevOpenCount {
+		t.Fatalf("expected no upstream stream opened for oversized request, got delta=%d", openCount-prevOpenCount)
+	}
 }
