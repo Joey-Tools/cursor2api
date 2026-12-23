@@ -1474,3 +1474,101 @@ func TestBridgedShellPropagatesExitCodeAndIdleWatchdogInterruptsBlockedSend(t *t
 		t.Fatalf("expected ErrStreamStalled when Send() blocks past idle timeout, got %v", err)
 	}
 }
+
+func TestToolRequestsListedBeforeSingleRemainingCallDoesNotDeadlock(t *testing.T) {
+	// Reproduces the split parallel batch case:
+	// Turn 0 returned call #1 early; Turn 1 sends call #1's result, then Cursor emits
+	// ToolRequestsListed{CallCount: 2} BEFORE ExecServerMessage for call #2.
+	// Turn 1 must return call #2 via the bounded fallback timer instead of deadlocking.
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(func(msg *AgentClientMessage, inCh chan recvItem) {
+				if msg.ExecClientMessage != nil && msg.ExecClientMessage.McpResult != nil {
+					if msg.ExecClientMessage.ID == 1 {
+						inCh <- recvItem{msg: &AgentServerMessage{
+							InteractionUpdate: &InteractionUpdate{
+								ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 2},
+							},
+						}}
+						inCh <- recvItem{msg: &AgentServerMessage{
+							ExecServerMessage: &ExecServerMessage{
+								ID:     2,
+								ExecID: "exec-2",
+								McpArgs: &McpArgs{
+									Name:       "copilot-view",
+									ToolName:   "view",
+									ToolCallID: "1_tool_split",
+									Args:       json.RawMessage(`{"path":"/tmp/b"}`),
+								},
+							},
+						}}
+						return
+					}
+					if msg.ExecClientMessage.ID == 2 {
+						inCh <- recvItem{msg: &AgentServerMessage{
+							InteractionUpdate: &InteractionUpdate{
+								TextDelta: &TextDeltaUpdate{Text: "both-done"},
+							},
+						}}
+						inCh <- recvItem{msg: &AgentServerMessage{
+							InteractionUpdate: &InteractionUpdate{
+								TurnEnded: &TurnEndedUpdate{InputTokens: 30, OutputTokens: 3},
+							},
+						}}
+					}
+				}
+			})
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "exec-1",
+					McpArgs: &McpArgs{
+						Name:       "copilot-view",
+						ToolName:   "view",
+						ToolCallID: "0_tool_split",
+						Args:       json.RawMessage(`{"path":"/tmp/a"}`),
+					},
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm := NewSessionManager(opener, time.Minute)
+	sm.SetStreamIdleTimeout(3 * time.Second)
+	defer sm.Close()
+
+	tools := []McpToolDefinition{{
+		Name:               "copilot-view",
+		ProviderIdentifier: "copilot",
+		ToolName:           "view",
+		InputSchemaJSON:    `{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`,
+	}}
+
+	res0, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "read two files",
+		Tools:    tools,
+	}, TurnCallbacks{})
+	if err != nil || len(res0.ToolCalls) != 1 || res0.ToolCalls[0].ToolCallID != "0_tool_split" {
+		t.Fatalf("Turn 0 unexpected: res=%+v err=%v", res0, err)
+	}
+
+	res1, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		Model:   UsableModel{ModelID: "gemini-4-neon-high"},
+		Tools:   tools,
+		Results: []ToolResult{{ToolCallID: "0_tool_split", Content: "file a"}},
+	}, TurnCallbacks{})
+	if err != nil || !matched || len(res1.ToolCalls) != 1 || res1.ToolCalls[0].ToolCallID != "1_tool_split" {
+		t.Fatalf("Turn 1 deadlocked or failed: matched=%v err=%v res=%+v", matched, err, res1)
+	}
+
+	res2, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		Model:   UsableModel{ModelID: "gemini-4-neon-high"},
+		Tools:   tools,
+		Results: []ToolResult{{ToolCallID: "1_tool_split", Content: "file b"}},
+	}, TurnCallbacks{})
+	if err != nil || !matched || res2.FinishReason != "stop" || res2.Text != "both-done" {
+		t.Fatalf("Turn 2 failed: matched=%v err=%v res=%+v", matched, err, res2)
+	}
+}

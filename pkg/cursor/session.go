@@ -24,7 +24,7 @@ import (
 const (
 	DefaultMCPServerID        = "copilot"
 	defaultPausedSessionTTL   = 10 * time.Minute
-	defaultSiblingGraceDelay  = 250 * time.Millisecond
+	defaultSiblingGraceDelay  = 600 * time.Millisecond
 	defaultListedFallbackWait = 500 * time.Millisecond
 	defaultCheckpointTTL      = 60 * time.Minute
 	defaultMaxCheckpoints     = 64
@@ -1135,11 +1135,16 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 		if expectedCalls > 0 && len(pendingBatch)+inlineHandled >= expectedCalls {
 			return true
 		}
-		if expectedCalls == 0 {
-			stopGrace()
-			graceTimer = time.NewTimer(defaultSiblingGraceDelay)
-			graceCh = graceTimer.C
+		// Always arm a bounded grace timer while waiting for additional sibling tool calls:
+		// even when ToolRequestsListed arrived first (expectedCalls > 0), an earlier sibling
+		// may already have been returned on a prior turn, so leaving graceTimer unset would deadlock.
+		stopGrace()
+		delay := defaultSiblingGraceDelay
+		if expectedCalls > 0 {
+			delay = defaultListedFallbackWait
 		}
+		graceTimer = time.NewTimer(delay)
+		graceCh = graceTimer.C
 		return false
 	}
 
@@ -1404,8 +1409,10 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 
 			if msg.InteractionUpdate != nil {
 				u := msg.InteractionUpdate
-				if len(u.PartialToolCall) > 0 && len(pendingBatch) > 0 && expectedCalls == 0 {
-					// Another sibling tool call is still streaming; extend the fallback grace window.
+				if len(pendingBatch) > 0 && expectedCalls == 0 &&
+					(len(u.PartialToolCall) > 0 || len(u.ToolCallStarted) > 0 || (u.TokenDelta != nil && u.TokenDelta.Tokens > 0)) {
+					// Another sibling tool call is still streaming before ToolRequestsListed;
+					// extend the grace window so parallel tool calls stay batched together.
 					stopGrace()
 					graceTimer = time.NewTimer(defaultSiblingGraceDelay)
 					graceCh = graceTimer.C
