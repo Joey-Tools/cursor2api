@@ -28,7 +28,7 @@ const (
 	defaultListedFallbackWait = 500 * time.Millisecond
 	defaultCheckpointTTL      = 60 * time.Minute
 	defaultMaxCheckpoints     = 64
-	defaultMaxCheckpointBytes = 32 << 20 // 32 MiB cap for cached KV blobs + checkpoints
+	defaultMaxCheckpointBytes = 128 << 20 // 128 MiB cap for cached KV blobs + checkpoints
 	defaultStreamIdleTimeout  = 90 * time.Second
 )
 
@@ -168,13 +168,14 @@ type ContinueInput struct {
 // SessionManager coordinates live Cursor turns, hot-paused tool-call continuations,
 // and content-addressed conversation checkpoints for cross-turn and forked prefix-cache reuse.
 type SessionManager struct {
-	opener            StreamOpener
-	caps              CapabilityStore
-	pausedTTL         time.Duration
-	checkpointTTL     time.Duration
-	streamIdleTimeout time.Duration
-	logf              func(format string, args ...any)
-	now               func() time.Time
+	opener             StreamOpener
+	caps               CapabilityStore
+	pausedTTL          time.Duration
+	checkpointTTL      time.Duration
+	maxCheckpointBytes int
+	streamIdleTimeout  time.Duration
+	logf               func(format string, args ...any)
+	now                func() time.Time
 
 	mu              sync.Mutex
 	paused          map[string]*pausedSession // keyed by sorted tool_call_id signature and individual tool_call_id
@@ -222,15 +223,32 @@ func NewSessionManager(opener StreamOpener, pausedTTL time.Duration, caps ...Cap
 		store = NewMemoryCapabilityStore()
 	}
 	return &SessionManager{
-		opener:            opener,
-		caps:              store,
-		pausedTTL:         pausedTTL,
-		checkpointTTL:     defaultCheckpointTTL,
-		streamIdleTimeout: defaultStreamIdleTimeout,
-		now:               time.Now,
-		paused:            make(map[string]*pausedSession),
-		checkpoints:       make(map[string]*ConversationCheckpoint),
+		opener:             opener,
+		caps:               store,
+		pausedTTL:          pausedTTL,
+		checkpointTTL:      defaultCheckpointTTL,
+		maxCheckpointBytes: defaultMaxCheckpointBytes,
+		streamIdleTimeout:  defaultStreamIdleTimeout,
+		now:                time.Now,
+		paused:             make(map[string]*pausedSession),
+		checkpoints:        make(map[string]*ConversationCheckpoint),
 	}
+}
+
+// SetMaxCheckpointBytes overrides the total byte budget for cached conversation
+// checkpoints and KV blobs. Non-positive values restore the default (128 MiB).
+func (m *SessionManager) SetMaxCheckpointBytes(n int) {
+	if n <= 0 {
+		n = defaultMaxCheckpointBytes
+	}
+	m.mu.Lock()
+	m.maxCheckpointBytes = n
+	for len(m.checkpoints) > defaultMaxCheckpoints || m.checkpointBytes > m.maxCheckpointBytes {
+		if !m.evictOldestCheckpointLocked("") {
+			break
+		}
+	}
+	m.mu.Unlock()
 }
 
 // SetStreamIdleTimeout configures how long a turn may wait without any substantive
@@ -277,12 +295,21 @@ func (m *SessionManager) SaveCheckpoint(historyHash string, cp *ConversationChec
 	cp.CreatedAt = now
 	cp.LastUsedAt = now
 	cp.ByteSize = estimateCheckpointBytes(cp)
-	if cp.ByteSize > defaultMaxCheckpointBytes {
-		m.deleteCheckpoint(key)
-		return
-	}
 
 	m.mu.Lock()
+	maxBytes := m.maxCheckpointBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxCheckpointBytes
+	}
+	if cp.ByteSize > maxBytes {
+		if old, ok := m.checkpoints[key]; ok {
+			m.checkpointBytes -= old.ByteSize
+			delete(m.checkpoints, key)
+		}
+		m.mu.Unlock()
+		m.debugf("cursor checkpoint skipped: conv=%s size=%d exceeds max=%d", cp.ConversationID, cp.ByteSize, maxBytes)
+		return
+	}
 	defer m.mu.Unlock()
 	m.evictExpiredCheckpointsLocked(now)
 	if old, ok := m.checkpoints[key]; ok {
@@ -291,7 +318,7 @@ func (m *SessionManager) SaveCheckpoint(historyHash string, cp *ConversationChec
 	m.checkpoints[key] = cp
 	m.checkpointBytes += cp.ByteSize
 
-	for len(m.checkpoints) > defaultMaxCheckpoints || m.checkpointBytes > defaultMaxCheckpointBytes {
+	for len(m.checkpoints) > defaultMaxCheckpoints || m.checkpointBytes > maxBytes {
 		if !m.evictOldestCheckpointLocked(key) {
 			break
 		}
@@ -710,13 +737,12 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 
 	ps := m.claimPaused(ids)
 	if ps == nil {
+		m.debugf("cursor continue miss: reason=no_paused_match calls=%d first_id=%s", len(ids), ids[0])
 		return nil, false, nil
 	}
 
-	if ps.accountKey != in.AccountKey ||
-		(in.Model.ModelID != "" && ps.modelFingerprint != modelFingerprint(in.Model)) ||
-		ps.systemPromptHash != hashString(in.SystemPrompt) ||
-		ps.toolsHash != hashTools(in.Tools) {
+	if mismatch := continueMismatchReason(ps, in); mismatch != "" {
+		m.debugf("cursor continue miss: conv=%s reason=%s", ps.id, mismatch)
 		ps.close()
 		return nil, false, nil
 	}
@@ -773,6 +799,7 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 			if ctx.Err() != nil {
 				return nil, true, ctx.Err()
 			}
+			m.debugf("cursor continue miss: conv=%s reason=send_err err=%v", ps.id, err)
 			return nil, false, nil
 		}
 	}
@@ -786,6 +813,21 @@ func (m *SessionManager) ContinueWithToolResults(ctx context.Context, in Continu
 
 	res, err := m.driveUntilPauseOrDone(ctx, ps, in.MaxOutputTokens, cb)
 	return res, true, err
+}
+
+func continueMismatchReason(ps *pausedSession, in ContinueInput) string {
+	switch {
+	case ps.accountKey != in.AccountKey:
+		return "account_changed"
+	case in.Model.ModelID != "" && ps.modelFingerprint != modelFingerprint(in.Model):
+		return "model_changed"
+	case ps.systemPromptHash != hashString(in.SystemPrompt):
+		return "system_prompt_changed"
+	case ps.toolsHash != hashTools(in.Tools):
+		return "tools_changed"
+	default:
+		return ""
+	}
 }
 
 var copilotShellExitRe = regexp.MustCompile(`(?i)(?:<shellId:[^>]*\bexit code (\d+)\s*>|(?:command failed with|exited with|exit) (?:code|status)[:\s]+(\d+))\s*$`)
