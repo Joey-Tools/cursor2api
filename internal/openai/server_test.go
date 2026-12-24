@@ -844,3 +844,134 @@ func TestStalledUpstreamReturnsGatewayTimeout(t *testing.T) {
 		t.Fatalf("expected 504 on stalled stream, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func makeNoisyPNGBase64(t *testing.T, w, h int) string {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	// Deterministic pseudo-random pixel pattern so PNG deflate cannot trivially compress it away.
+	var state uint32 = 0x12345678
+	for i := 0; i < len(img.Pix); i += 4 {
+		state = state*1664525 + 1013904223
+		img.Pix[i+0] = byte(state >> 24)
+		img.Pix[i+1] = byte(state >> 16)
+		img.Pix[i+2] = byte(state >> 8)
+		img.Pix[i+3] = 255
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(buf.Bytes())
+}
+
+func TestOversizedPNGAutoCompressesAndMultiTurnEvictsOldestImages(t *testing.T) {
+	// 1. Real oversized high-res PNG (> 2 MiB base64) is downscaled & JPEG-compressed automatically.
+	bigPNG := makeNoisyPNGBase64(t, 1800, 1200)
+	if len(bigPNG) <= perImageCompressThresholdB64 {
+		t.Fatalf("test fixture PNG base64 unexpectedly small: %d bytes", len(bigPNG))
+	}
+
+	var capturedRuns []*cursor.AgentRunRequest
+	opener := fakeOpener{
+		fn: func(_ context.Context, initial *cursor.AgentClientMessage) (cursor.Stream, error) {
+			capturedRuns = append(capturedRuns, initial.RunRequest)
+			fs := &fakeStream{inCh: make(chan fakeRecv, 8)}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				ConversationCheckpointUpdate: json.RawMessage(`{"turns":["ok"]}`),
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TextDelta: &cursor.TextDeltaUpdate{Text: "ok"},
+				},
+			}}
+			fs.inCh <- fakeRecv{msg: &cursor.AgentServerMessage{
+				InteractionUpdate: &cursor.InteractionUpdate{
+					TurnEnded: &cursor.TurnEndedUpdate{InputTokens: 10, OutputTokens: 2},
+				},
+			}}
+			return fs, nil
+		},
+	}
+
+	srv := newTestServer(t, "test-tok", opener)
+	post := func(sessionID, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer test-tok")
+		if sessionID != "" {
+			req.Header.Set("X-Client-Session-Id", sessionID)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	singleBody := `{"model":"gemini-4-neon-1m","messages":[{"role":"user","content":[{"type":"text","text":"Describe"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + bigPNG + `"}}]}]}`
+	rec1 := post("sess-img", singleBody)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected compressed high-res PNG to succeed, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+	imgs1 := capturedRuns[0].Action.UserMessageAction.UserMessage.SelectedContext.SelectedImages
+	if len(imgs1) != 1 || imgs1[0].MimeType != "image/jpeg" {
+		t.Fatalf("expected compressed JPEG image, got %+v", imgs1)
+	}
+	if len(imgs1[0].Data) >= len(bigPNG) {
+		t.Fatalf("expected compressed base64 (%d) < original (%d)", len(imgs1[0].Data), len(bigPNG))
+	}
+	if imgs1[0].Dimension == nil || imgs1[0].Dimension.Width > 1600 || imgs1[0].Dimension.Height > 1600 {
+		t.Fatalf("expected downscaled dimensions <= 1600, got %+v", imgs1[0].Dimension)
+	}
+
+	// 2. Cold-start multi-turn history whose earlier turns exceed 32 MiB incoming body AND 24 MiB image cap
+	// (simulating the exact wedged-session bug with non-decodable WebP/opaque screenshots) must NOT return 400:
+	// oldest historical images are omitted while keeping the newest turn's image intact.
+	smallPNG := makeTestPNGBase64(t, 16, 12)
+	opaque9MiB := base64.StdEncoding.EncodeToString(make([]byte, 9<<20)) // ~12 MiB base64 each, non-compressible webp
+	multiTurnBody := `{"model":"gemini-4-neon-1m","messages":[` +
+		`{"role":"user","content":[{"type":"text","text":"turn1"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,` + opaque9MiB + `"}}]},` +
+		`{"role":"assistant","content":"ack1"},` +
+		`{"role":"user","content":[{"type":"text","text":"turn2"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,` + opaque9MiB + `"}}]},` +
+		`{"role":"assistant","content":"ack2"},` +
+		`{"role":"user","content":[{"type":"text","text":"turn3"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,` + opaque9MiB + `"}}]},` +
+		`{"role":"assistant","content":"ack3"},` +
+		`{"role":"user","content":[{"type":"text","text":"latest"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + smallPNG + `"}}]}]}`
+	if len(multiTurnBody) <= cursor.MaxConnectFrameBytes {
+		t.Fatalf("expected multiTurnBody > 32 MiB to test incoming body limit, got %d bytes", len(multiTurnBody))
+	}
+	rec2 := post("sess-cold", multiTurnBody)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected multi-turn historical eviction to succeed instead of wedging with 400, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	lastRun := capturedRuns[len(capturedRuns)-1]
+	lastMsg := lastRun.Action.UserMessageAction.UserMessage
+	if !strings.Contains(lastMsg.Text, "[earlier image omitted due to upstream frame size limit]") {
+		t.Fatalf("expected omitted historical image placeholder in prompt, got %q", lastMsg.Text)
+	}
+	if !strings.Contains(lastMsg.Text, "[attached image #") {
+		t.Fatalf("expected retained image reference in prompt, got %q", lastMsg.Text)
+	}
+	keptImgs := lastMsg.SelectedContext.SelectedImages
+	if len(keptImgs) == 0 || keptImgs[len(keptImgs)-1].Data != smallPNG {
+		t.Fatalf("expected latest turn's smallPNG to be preserved as the final image, got count=%d", len(keptImgs))
+	}
+
+	// 3. Follow-up turn on the SAME session hits cached checkpoint using ONLY delta text,
+	// without re-decoding or rejecting the >36 MiB historical images in messages.
+	followUpBody := `{"model":"gemini-4-neon-1m","messages":[` +
+		`{"role":"user","content":[{"type":"text","text":"turn1"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,` + opaque9MiB + `"}}]},` +
+		`{"role":"assistant","content":"ack1"},` +
+		`{"role":"user","content":[{"type":"text","text":"turn2"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,` + opaque9MiB + `"}}]},` +
+		`{"role":"assistant","content":"ack2"},` +
+		`{"role":"user","content":[{"type":"text","text":"turn3"},{"type":"image_url","image_url":{"url":"data:image/webp;base64,` + opaque9MiB + `"}}]},` +
+		`{"role":"assistant","content":"ack3"},` +
+		`{"role":"user","content":[{"type":"text","text":"latest"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + smallPNG + `"}}]},` +
+		`{"role":"assistant","content":"ok"},` +
+		`{"role":"user","content":"summarize please"}]}`
+	rec3 := post("sess-cold", followUpBody)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("checkpoint follow-up with huge image history failed: %d %s", rec3.Code, rec3.Body.String())
+	}
+	cpRun := capturedRuns[len(capturedRuns)-1]
+	if string(cpRun.ConversationState) != `{"turns":["ok"]}` || cpRun.Action.UserMessageAction.UserMessage.Text != "summarize please" {
+		t.Fatalf("expected checkpoint resume with delta text only, got state=%s text=%q", string(cpRun.ConversationState), cpRun.Action.UserMessageAction.UserMessage.Text)
+	}
+}

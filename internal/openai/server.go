@@ -187,7 +187,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
 	var req ChatCompletionRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, cursor.MaxConnectFrameBytes)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxIncomingRequestBodyBytes)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("invalid JSON body: %v", err))
 		return
 	}
@@ -217,28 +217,61 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
+	sysPrompt, _, err := BuildSystemPrompt(req.Messages, cursorTools, toolConstraint)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return
+	}
 	trailingToolResults, err := ExtractTrailingToolResults(req.Messages)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	sysPrompt, userPrompt, images, err := BuildPrompts(req.Messages, cursorTools, toolConstraint)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
-		return
-	}
 
+	accountKey := ""
+	if s.cfg.AccountKeyFunc != nil {
+		accountKey = s.cfg.AccountKeyFunc(r.Context())
+	}
 	clientSessionID := strings.TrimSpace(r.Header.Get("X-Client-Session-Id"))
+
 	var (
 		prefixHash  string
 		deltaText   string
 		deltaImages []cursor.ImageAttachment
+		userPrompt  string
+		images      []cursor.ImageAttachment
+		lazyFull    bool
 	)
-	if len(trailingToolResults) == 0 {
-		if ph, dt, di, ok := SplitDeltaForCheckpoint(req.Messages); ok {
+	if len(trailingToolResults) > 0 {
+		// Hot tool-call continuation only transmits trailingToolResults; defer full-history
+		// BuildPrompts so accumulated historical screenshots are neither decoded nor rejected
+		// unless the paused stream is gone and we must fall back to a fresh turn.
+		lazyFull = true
+	} else {
+		ph, dt, di, ok, deltaErr := SplitDeltaForCheckpoint(req.Messages)
+		if deltaErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", deltaErr.Error())
+			return
+		}
+		if ok {
 			prefixHash = ph
 			deltaText = dt
 			deltaImages = di
+		}
+		if prefixHash != "" && s.cfg.Sessions.HasCheckpoint(accountKey, resolvedModel, sysPrompt, cursorTools, prefixHash) {
+			if err := validateAggregatePayloadBudget(sysPrompt, deltaText, deltaImages, cursorTools); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+				return
+			}
+			lazyFull = true
+		}
+	}
+
+	if !lazyFull {
+		sysPrompt, userPrompt, images, err = BuildPrompts(req.Messages, cursorTools, toolConstraint)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
 		}
 	}
 
@@ -246,12 +279,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	created := time.Now().Unix()
 
 	turnOpts := turnRequestOptions{
+		accountKey:          accountKey,
 		clientSessionID:     clientSessionID,
 		model:               resolvedModel,
 		messages:            req.Messages,
 		sysPrompt:           sysPrompt,
 		userPrompt:          userPrompt,
 		images:              images,
+		toolConstraint:      toolConstraint,
 		prefixHistoryHash:   prefixHash,
 		deltaUserText:       deltaText,
 		deltaImages:         deltaImages,
@@ -302,12 +337,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 }
 
 type turnRequestOptions struct {
+	accountKey          string
 	clientSessionID     string
 	model               cursor.UsableModel
 	messages            []ChatMessage
 	sysPrompt           string
 	userPrompt          string
 	images              []cursor.ImageAttachment
+	toolConstraint      string
 	prefixHistoryHash   string
 	deltaUserText       string
 	deltaImages         []cursor.ImageAttachment
@@ -315,6 +352,13 @@ type turnRequestOptions struct {
 	maxOutputTokens     int
 	trailingToolResults []cursor.ToolResult
 }
+
+type requestValidationError struct {
+	err error
+}
+
+func (e *requestValidationError) Error() string { return e.err.Error() }
+func (e *requestValidationError) Unwrap() error { return e.err }
 
 func (s *Server) handleStreamingCompletion(
 	w http.ResponseWriter,
@@ -504,8 +548,8 @@ func (s *Server) executeTurn(
 	cb cursor.TurnCallbacks,
 ) (*cursor.TurnResult, error) {
 	start := time.Now()
-	accountKey := ""
-	if s.cfg.AccountKeyFunc != nil {
+	accountKey := opts.accountKey
+	if accountKey == "" && s.cfg.AccountKeyFunc != nil {
 		accountKey = s.cfg.AccountKeyFunc(ctx)
 	}
 
@@ -533,6 +577,17 @@ func (s *Server) executeTurn(
 		}
 	}
 
+	var fullPromptFn func() (string, []cursor.ImageAttachment, error)
+	if opts.userPrompt == "" && len(opts.images) == 0 {
+		fullPromptFn = func() (string, []cursor.ImageAttachment, error) {
+			_, up, imgs, buildErr := BuildPrompts(opts.messages, opts.cursorTools, opts.toolConstraint)
+			if buildErr != nil {
+				return "", nil, &requestValidationError{err: buildErr}
+			}
+			return up, imgs, nil
+		}
+	}
+
 	res, err = s.cfg.Sessions.StartTurn(ctx, cursor.RunTurnInput{
 		AccountKey:        accountKey,
 		ClientSessionID:   opts.clientSessionID,
@@ -546,6 +601,7 @@ func (s *Server) executeTurn(
 		PrefixHistoryHash: opts.prefixHistoryHash,
 		DeltaUserText:     opts.deltaUserText,
 		DeltaImages:       opts.deltaImages,
+		FullPromptFunc:    fullPromptFn,
 	}, cb)
 	if res != nil && res.ResumedFromCheckpoint {
 		route = "checkpoint"
@@ -600,8 +656,12 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 	errType := "upstream_error"
 	errCode := ""
 
+	var rve *requestValidationError
 	var ce *cursor.ConnectError
-	if errors.As(err, &ce) {
+	if errors.As(err, &rve) {
+		status = http.StatusBadRequest
+		errType = "invalid_request_error"
+	} else if errors.As(err, &ce) {
 		errCode = ce.Code
 		switch ce.Code {
 		case "unauthenticated":

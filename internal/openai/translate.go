@@ -19,10 +19,14 @@ import (
 
 const (
 	// Keep aggregate base64 image payloads plus prompt/tools comfortably within cursor.MaxConnectFrameBytes (32 MiB).
-	maxImageBytesPerItem         = 18 << 20 // 18 MiB decoded (~24 MiB base64)
-	maxAggregateImageBase64Bytes = 24 << 20 // 24 MiB total base64 across all images in a request
+	maxRawImageBytesPerItem      = 32 << 20 // 32 MiB decoded input cap before optional auto-compression
+	maxImageBytesPerItem         = 18 << 20 // 18 MiB decoded (~24 MiB base64) after optional auto-compression
+	maxAggregateImageBase64Bytes = 24 << 20 // 24 MiB total base64 across all images in a single upstream frame
 	maxRequestFrameBudgetBytes   = cursor.MaxConnectFrameBytes - (1 << 20)
 	maxImagesPerRequest          = 16
+	// Allow larger incoming OpenAI HTTP request bodies (e.g. long multi-turn vision sessions
+	// carrying historical screenshots) while still strictly bounding every upstream Connect frame.
+	maxIncomingRequestBodyBytes = 128 << 20
 )
 
 type contentPart struct {
@@ -145,7 +149,7 @@ func parseDataURIImage(uri string) (cursor.ImageAttachment, error) {
 		return r
 	}, b64Payload)
 
-	if base64.StdEncoding.DecodedLen(len(cleanB64)) > maxImageBytesPerItem+4 {
+	if base64.StdEncoding.DecodedLen(len(cleanB64)) > maxRawImageBytesPerItem+4 {
 		return cursor.ImageAttachment{}, fmt.Errorf("image exceeds maximum decoded size of %d bytes", maxImageBytesPerItem)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(cleanB64)
@@ -158,17 +162,25 @@ func parseDataURIImage(uri string) (cursor.ImageAttachment, error) {
 	if len(decoded) == 0 {
 		return cursor.ImageAttachment{}, fmt.Errorf("decoded image data is empty")
 	}
-	if len(decoded) > maxImageBytesPerItem {
+	if len(decoded) > maxRawImageBytesPerItem {
 		return cursor.ImageAttachment{}, fmt.Errorf("image exceeds maximum decoded size of %d bytes", maxImageBytesPerItem)
 	}
 
 	w, h := decodeImageDimensions(mimeType, decoded)
-	return cursor.ImageAttachment{
+	att := cursor.ImageAttachment{
 		DataBase64: base64.StdEncoding.EncodeToString(decoded),
 		MimeType:   mimeType,
 		Width:      w,
 		Height:     h,
-	}, nil
+	}
+	if len(decoded) > maxImageBytesPerItem {
+		compressed, _ := compressImagesForBudget([]cursor.ImageAttachment{att}, maxAggregateImageBase64Bytes)
+		att = compressed[0]
+		if base64.StdEncoding.DecodedLen(len(att.DataBase64)) > maxImageBytesPerItem+4 {
+			return cursor.ImageAttachment{}, fmt.Errorf("image exceeds maximum decoded size of %d bytes", maxImageBytesPerItem)
+		}
+	}
+	return att, nil
 }
 
 func decodeImageDimensions(mimeType string, data []byte) (int, int) {
@@ -225,7 +237,6 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 	}
 	var out []cursor.ToolResult
 	totalImages := 0
-	totalImageB64 := 0
 	for i := idx + 1; i < len(messages); i++ {
 		m := messages[i]
 		if m.ToolCallID == "" {
@@ -239,11 +250,10 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 		if totalImages > maxImagesPerRequest {
 			return nil, fmt.Errorf("too many images in tool results (max %d)", maxImagesPerRequest)
 		}
-		for _, img := range imgs {
-			totalImageB64 += len(img.DataBase64)
-		}
-		if totalImageB64 > maxAggregateImageBase64Bytes || jsonEncodedLen(txt)+totalImageB64 > maxRequestFrameBudgetBytes {
-			return nil, fmt.Errorf("aggregate tool result payload exceeds %d-byte upstream frame budget", maxRequestFrameBudgetBytes)
+		if len(imgs) > 0 {
+			textLen := jsonEncodedLen(txt)
+			imgBudget := min(maxAggregateImageBase64Bytes, max(0, maxRequestFrameBudgetBytes-textLen))
+			imgs, _ = compressImagesForBudget(imgs, imgBudget)
 		}
 		out = append(out, cursor.ToolResult{
 			ToolCallID: m.ToolCallID,
@@ -251,6 +261,15 @@ func ExtractTrailingToolResults(messages []ChatMessage) ([]cursor.ToolResult, er
 			Images:     imgs,
 			IsError:    m.IsError,
 		})
+	}
+	totalImageB64 := 0
+	for _, r := range out {
+		for _, img := range r.Images {
+			totalImageB64 += len(img.DataBase64)
+		}
+		if totalImageB64 > maxAggregateImageBase64Bytes || jsonEncodedLen(r.Content)+totalImageB64 > maxRequestFrameBudgetBytes {
+			return nil, fmt.Errorf("aggregate tool result payload exceeds %d-byte upstream frame budget", maxRequestFrameBudgetBytes)
+		}
 	}
 	return out, nil
 }
@@ -356,9 +375,9 @@ func ApplyToolChoice(tools []cursor.McpToolDefinition, directive ToolChoiceDirec
 	}
 }
 
-// BuildPrompts separates OpenAI system/developer messages (plus tool execution rule)
-// from the user/conversation prompt text and collects validated inline images.
-func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition, extraToolInstruction ...string) (systemPrompt string, userPrompt string, images []cursor.ImageAttachment, err error) {
+// BuildSystemPrompt extracts and validates OpenAI system/developer messages and
+// appends the MCP tool execution rule without decoding conversation history images.
+func BuildSystemPrompt(messages []ChatMessage, cursorTools []cursor.McpToolDefinition, extraToolInstruction ...string) (string, []ChatMessage, error) {
 	var sysParts []string
 	var convParts []ChatMessage
 
@@ -367,10 +386,10 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 		if role == "system" || role == "developer" {
 			txt, sysImgs, parseErr := ExtractMessageContent(m.Content)
 			if parseErr != nil {
-				return "", "", nil, parseErr
+				return "", nil, parseErr
 			}
 			if len(sysImgs) > 0 {
-				return "", "", nil, fmt.Errorf("images are not supported in %s messages", role)
+				return "", nil, fmt.Errorf("images are not supported in %s messages", role)
 			}
 			if trimmed := strings.TrimSpace(txt); trimmed != "" {
 				sysParts = append(sysParts, trimmed)
@@ -397,7 +416,34 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 		sysParts = append(sysParts, rule)
 	}
 
-	systemPrompt = strings.Join(sysParts, "\n\n")
+	return strings.Join(sysParts, "\n\n"), convParts, nil
+}
+
+type parsedTurn struct {
+	msg    ChatMessage
+	role   string
+	text   string
+	images []cursor.ImageAttachment
+}
+
+type imageSlot struct {
+	turnIdx int
+	imgIdx  int
+	img     cursor.ImageAttachment
+	dropped bool
+}
+
+// BuildPrompts separates OpenAI system/developer messages (plus tool execution rule)
+// from the user/conversation prompt text and collects validated inline images.
+// Oversized decodable screenshots are transparently downscaled/JPEG-compressed to fit
+// within Cursor's Connect frame budget; in multi-turn histories that still exceed the
+// image count or frame budget, the oldest historical images are gracefully omitted so
+// long vision sessions never permanently wedge with HTTP 400.
+func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition, extraToolInstruction ...string) (systemPrompt string, userPrompt string, images []cursor.ImageAttachment, err error) {
+	systemPrompt, convParts, err := BuildSystemPrompt(messages, cursorTools, extraToolInstruction...)
+	if err != nil {
+		return "", "", nil, err
+	}
 
 	// Single plain user turn: pass cleanly without synthetic transcript tags.
 	if len(convParts) == 1 && strings.EqualFold(convParts[0].Role, "user") {
@@ -405,42 +451,144 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 		if parseErr != nil {
 			return "", "", nil, parseErr
 		}
+		if len(imgs) > 0 {
+			imgBudget := computeImageBase64Budget(systemPrompt, txt, cursorTools)
+			imgs, _ = compressImagesForBudget(imgs, imgBudget)
+		}
 		if err := validateAggregatePayloadBudget(systemPrompt, txt, imgs, cursorTools); err != nil {
 			return "", "", nil, err
 		}
 		return systemPrompt, txt, imgs, nil
 	}
 
-	var b strings.Builder
+	turns := make([]parsedTurn, 0, len(convParts))
+	var slots []imageSlot
 	for i, m := range convParts {
-		if i > 0 {
-			b.WriteString("\n\n")
-		}
 		role := strings.ToLower(strings.TrimSpace(m.Role))
 		text, imgs, parseErr := ExtractMessageContent(m.Content)
 		if parseErr != nil {
 			return "", "", nil, parseErr
 		}
-		if len(images)+len(imgs) > maxImagesPerRequest {
-			return "", "", nil, fmt.Errorf("too many images in request (max %d)", maxImagesPerRequest)
+		turns = append(turns, parsedTurn{
+			msg:    m,
+			role:   role,
+			text:   text,
+			images: imgs,
+		})
+		for j, img := range imgs {
+			slots = append(slots, imageSlot{
+				turnIdx: i,
+				imgIdx:  j,
+				img:     img,
+			})
 		}
-		imgRefs := make([]string, 0, len(imgs))
-		for _, img := range imgs {
-			idx := len(images) + 1
-			if img.Filename == "" {
-				img.Filename = fmt.Sprintf("image-%d", idx)
+	}
+
+	currentTurnStart := findCurrentTurnStart(turns)
+
+	// Compress oversized decodable images against the frame budget available after text + tools.
+	if len(slots) > 0 {
+		rawPrompt := renderMultiTurnPrompt(turns, slots)
+		imgBudget := computeImageBase64Budget(systemPrompt, rawPrompt, cursorTools)
+		allImgs := make([]cursor.ImageAttachment, len(slots))
+		for i, sl := range slots {
+			allImgs[i] = sl.img
+		}
+		compressed, _ := compressImagesForBudget(allImgs, imgBudget)
+		for i := range slots {
+			slots[i].img = compressed[i]
+		}
+	}
+
+	// If a multi-turn conversation still exceeds image count or frame budget, evict
+	// the oldest historical images first (strictly before currentTurnStart) so the
+	// latest turn stays intact and the session never becomes permanently wedged.
+	if currentTurnStart > 0 && len(slots) > 0 {
+		for {
+			kept := collectKeptImages(slots)
+			promptCandidate := renderMultiTurnPrompt(turns, slots)
+			if validateAggregatePayloadBudget(systemPrompt, promptCandidate, kept, cursorTools) == nil {
+				break
 			}
-			images = append(images, img)
-			imgRefs = append(imgRefs, fmt.Sprintf("[attached image #%d]", idx))
+			evicted := false
+			for i := range slots {
+				if !slots[i].dropped && slots[i].turnIdx < currentTurnStart {
+					slots[i].dropped = true
+					evicted = true
+					break
+				}
+			}
+			if !evicted {
+				break
+			}
 		}
-		if len(imgRefs) > 0 {
+	}
+
+	userPrompt = renderMultiTurnPrompt(turns, slots)
+	images = collectKeptImages(slots)
+	if err := validateAggregatePayloadBudget(systemPrompt, userPrompt, images, cursorTools); err != nil {
+		return "", "", nil, err
+	}
+	return systemPrompt, userPrompt, images, nil
+}
+
+func findCurrentTurnStart(turns []parsedTurn) int {
+	if len(turns) <= 1 {
+		return 0
+	}
+	lastRole := turns[len(turns)-1].role
+	idx := len(turns) - 1
+	if lastRole == "user" || lastRole == "tool" {
+		for idx > 0 && turns[idx-1].role == lastRole {
+			idx--
+		}
+	}
+	return idx
+}
+
+func collectKeptImages(slots []imageSlot) []cursor.ImageAttachment {
+	var out []cursor.ImageAttachment
+	for _, sl := range slots {
+		if sl.dropped {
+			continue
+		}
+		img := sl.img
+		idx := len(out) + 1
+		if img.Filename == "" {
+			img.Filename = fmt.Sprintf("image-%d", idx)
+		}
+		out = append(out, img)
+	}
+	return out
+}
+
+func renderMultiTurnPrompt(turns []parsedTurn, slots []imageSlot) string {
+	// Index slots by turnIdx while assigning sequential 1-based numbers to retained images.
+	refsByTurn := make([][]string, len(turns))
+	keptNum := 0
+	for _, sl := range slots {
+		if sl.dropped {
+			refsByTurn[sl.turnIdx] = append(refsByTurn[sl.turnIdx], "[earlier image omitted due to upstream frame size limit]")
+			continue
+		}
+		keptNum++
+		refsByTurn[sl.turnIdx] = append(refsByTurn[sl.turnIdx], fmt.Sprintf("[attached image #%d]", keptNum))
+	}
+
+	var b strings.Builder
+	for i, t := range turns {
+		if i > 0 {
+			b.WriteString("\n\n")
+		}
+		text := t.text
+		if len(refsByTurn[i]) > 0 {
 			if text != "" {
 				text += "\n"
 			}
-			text += strings.Join(imgRefs, " ")
+			text += strings.Join(refsByTurn[i], " ")
 		}
 
-		switch role {
+		switch t.role {
 		case "user":
 			b.WriteString("<user>\n")
 			b.WriteString(text)
@@ -450,7 +598,7 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 			if text != "" {
 				b.WriteString(text)
 			}
-			for _, tc := range m.ToolCalls {
+			for _, tc := range t.msg.ToolCalls {
 				if text != "" {
 					b.WriteString("\n")
 				}
@@ -458,18 +606,34 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 			}
 			b.WriteString("\n</assistant>")
 		case "tool":
-			b.WriteString(fmt.Sprintf("<tool_result tool_call_id=%q>\n", m.ToolCallID))
+			b.WriteString(fmt.Sprintf("<tool_result tool_call_id=%q>\n", t.msg.ToolCallID))
 			b.WriteString(text)
 			b.WriteString("\n</tool_result>")
 		default:
-			b.WriteString(fmt.Sprintf("<%s>\n%s\n</%s>", role, text, role))
+			b.WriteString(fmt.Sprintf("<%s>\n%s\n</%s>", t.role, text, t.role))
 		}
 	}
-	userPrompt = b.String()
-	if err := validateAggregatePayloadBudget(systemPrompt, userPrompt, images, cursorTools); err != nil {
-		return "", "", nil, err
+	return b.String()
+}
+
+func computeImageBase64Budget(systemPrompt, userPrompt string, tools []cursor.McpToolDefinition) int {
+	toolsBytes := 0
+	if len(tools) > 0 {
+		if raw, err := json.Marshal(tools); err == nil {
+			toolsBytes = len(raw) * 2
+		}
 	}
-	return systemPrompt, userPrompt, images, nil
+	nativePromptBytes := jsonEncodedLen(systemPrompt) + jsonEncodedLen(userPrompt)
+	embeddedPromptBytes := jsonEncodedLen(cursor.EmbedSystemPrompt(systemPrompt, userPrompt))
+	promptBytes := max(nativePromptBytes, embeddedPromptBytes)
+	rem := maxRequestFrameBudgetBytes - promptBytes - toolsBytes
+	if rem < 0 {
+		rem = 0
+	}
+	if rem > maxAggregateImageBase64Bytes {
+		return maxAggregateImageBase64Bytes
+	}
+	return rem
 }
 
 func validateAggregatePayloadBudget(systemPrompt, userPrompt string, images []cursor.ImageAttachment, tools []cursor.McpToolDefinition) error {
@@ -541,7 +705,7 @@ func ConvertToolCalls(calls []cursor.ToolCallRequest, includeIndex bool) []ToolC
 // one or more new user messages following a completed assistant message.
 // If so, it returns the canonical hash of the non-system prefix up through that assistant
 // message plus the delta user text/images to send when resuming a cached Cursor checkpoint.
-func SplitDeltaForCheckpoint(messages []ChatMessage) (prefixHash string, deltaText string, deltaImages []cursor.ImageAttachment, ok bool) {
+func SplitDeltaForCheckpoint(messages []ChatMessage) (prefixHash string, deltaText string, deltaImages []cursor.ImageAttachment, ok bool, err error) {
 	var conv []ChatMessage
 	for _, m := range messages {
 		role := strings.ToLower(strings.TrimSpace(m.Role))
@@ -551,7 +715,7 @@ func SplitDeltaForCheckpoint(messages []ChatMessage) (prefixHash string, deltaTe
 		conv = append(conv, m)
 	}
 	if len(conv) < 2 {
-		return "", "", nil, false
+		return "", "", nil, false, nil
 	}
 
 	// Trailing messages must all be user messages (not tool results).
@@ -560,22 +724,22 @@ func SplitDeltaForCheckpoint(messages []ChatMessage) (prefixHash string, deltaTe
 		tailStart--
 	}
 	if tailStart == len(conv) || tailStart == 0 {
-		return "", "", nil, false
+		return "", "", nil, false, nil
 	}
 	// The message immediately preceding the new user turn must be a completed assistant text turn.
 	prev := conv[tailStart-1]
 	if !strings.EqualFold(strings.TrimSpace(prev.Role), "assistant") || len(prev.ToolCalls) > 0 {
-		return "", "", nil, false
+		return "", "", nil, false, nil
 	}
 
 	var b strings.Builder
 	for i := tailStart; i < len(conv); i++ {
-		txt, imgs, err := ExtractMessageContent(conv[i].Content)
-		if err != nil {
-			return "", "", nil, false
+		txt, imgs, parseErr := ExtractMessageContent(conv[i].Content)
+		if parseErr != nil {
+			return "", "", nil, false, parseErr
 		}
 		if len(deltaImages)+len(imgs) > maxImagesPerRequest {
-			return "", "", nil, false
+			return "", "", nil, false, fmt.Errorf("too many images in request (max %d)", maxImagesPerRequest)
 		}
 		if b.Len() > 0 && txt != "" {
 			b.WriteString("\n\n")
@@ -584,9 +748,52 @@ func SplitDeltaForCheckpoint(messages []ChatMessage) (prefixHash string, deltaTe
 		deltaImages = append(deltaImages, imgs...)
 	}
 	if strings.TrimSpace(b.String()) == "" && len(deltaImages) == 0 {
-		return "", "", nil, false
+		return "", "", nil, false, nil
 	}
-	return HashConversationHistory(conv[:tailStart], ""), b.String(), deltaImages, true
+	if len(deltaImages) > 0 {
+		deltaBudget := min(maxAggregateImageBase64Bytes, max(0, maxRequestFrameBudgetBytes-jsonEncodedLen(b.String())))
+		deltaImages, _ = compressImagesForBudget(deltaImages, deltaBudget)
+	}
+	return HashConversationHistory(conv[:tailStart], ""), b.String(), deltaImages, true, nil
+}
+
+// extractMessageForHash parses text and raw image_url strings without base64-decoding
+// or image-decoding historical screenshots, keeping checkpoint hashing O(bytes) and
+// invariant across image compression passes.
+func extractMessageForHash(raw json.RawMessage) (string, []string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", nil
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s, nil
+	}
+	var parts []contentPart
+	if json.Unmarshal(raw, &parts) == nil {
+		var b strings.Builder
+		var imgHashes []string
+		for _, p := range parts {
+			switch p.Type {
+			case "text", "input_text", "output_text":
+				if p.Text != "" {
+					if b.Len() > 0 {
+						b.WriteString("\n")
+					}
+					b.WriteString(p.Text)
+				}
+			case "image_url", "input_image":
+				urlStr, err := extractImageURLString(p.ImageURL)
+				if err != nil {
+					urlStr = strings.TrimSpace(string(p.ImageURL))
+				}
+				sum := sha256.Sum256([]byte(urlStr))
+				imgHashes = append(imgHashes, hex.EncodeToString(sum[:]))
+			}
+		}
+		return b.String(), imgHashes
+	}
+	return trimmed, nil
 }
 
 // HashConversationHistory returns a deterministic SHA-256 digest of the non-system
@@ -621,15 +828,7 @@ func HashConversationHistory(messages []ChatMessage, appendedAssistantText strin
 		if role == "system" || role == "developer" {
 			continue
 		}
-		txt, imgs, err := ExtractMessageContent(m.Content)
-		if err != nil {
-			txt = strings.TrimSpace(string(m.Content))
-		}
-		var imgHashes []string
-		for _, img := range imgs {
-			sum := sha256.Sum256([]byte(img.MimeType + ":" + img.DataBase64))
-			imgHashes = append(imgHashes, hex.EncodeToString(sum[:]))
-		}
+		txt, imgHashes := extractMessageForHash(m.Content)
 		writeMsg(role, txt, m.ToolCallID, m.ToolCalls, imgHashes)
 	}
 	if appendedAssistantText != "" {
