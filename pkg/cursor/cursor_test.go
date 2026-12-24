@@ -553,6 +553,24 @@ func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
 	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-1"); cp == nil {
 		t.Fatal("valid existing checkpoint should not be evicted by an oversized candidate")
 	}
+
+	// A single blob exceeding the 32 MiB outbound Connect frame cap must be excluded
+	// even when total checkpoint cache budget is >= 128 MiB, while multi-blob checkpoints
+	// with individually replayable blobs remain cacheable.
+	sm.SetMaxCheckpointBytes(defaultMaxCheckpointBytes)
+	unreplayable := &ConversationCheckpoint{
+		ConversationID:   "conv-unreplayable",
+		AccountKey:       "acct-1",
+		ModelFingerprint: modelFingerprint(model),
+		SystemPromptHash: hashString("sys"),
+		ToolsHash:        hashTools(nil),
+		State:            json.RawMessage(`{"turns":["u"]}`),
+		Blobs:            map[string]string{"huge-blob": string(make([]byte, maxReplayableCheckpointComponentBytes+1))},
+	}
+	sm.SaveCheckpoint("hist-unreplayable", unreplayable)
+	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-unreplayable"); cp != nil {
+		t.Fatal("checkpoint with single blob exceeding outbound frame cap must not be cached")
+	}
 }
 
 func TestLateToolRequestsListedWithInlineRejectionDoesNotStall(t *testing.T) {

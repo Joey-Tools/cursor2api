@@ -22,14 +22,15 @@ import (
 )
 
 const (
-	DefaultMCPServerID        = "copilot"
-	defaultPausedSessionTTL   = 10 * time.Minute
-	defaultSiblingGraceDelay  = 600 * time.Millisecond
-	defaultListedFallbackWait = 500 * time.Millisecond
-	defaultCheckpointTTL      = 60 * time.Minute
-	defaultMaxCheckpoints     = 64
-	defaultMaxCheckpointBytes = 128 << 20 // 128 MiB cap for cached KV blobs + checkpoints
-	defaultStreamIdleTimeout  = 90 * time.Second
+	DefaultMCPServerID                    = "copilot"
+	defaultPausedSessionTTL               = 10 * time.Minute
+	defaultSiblingGraceDelay              = 600 * time.Millisecond
+	defaultListedFallbackWait             = 500 * time.Millisecond
+	defaultCheckpointTTL                  = 60 * time.Minute
+	defaultMaxCheckpoints                 = 64
+	defaultMaxCheckpointBytes             = 128 << 20 // 128 MiB total cap across cached KV blobs + checkpoints
+	maxReplayableCheckpointComponentBytes = MaxConnectFrameBytes - (1 << 20)
+	defaultStreamIdleTimeout              = 90 * time.Second
 )
 
 // ErrStreamStalled is returned when the upstream Cursor stream sends no substantive
@@ -295,6 +296,11 @@ func (m *SessionManager) SaveCheckpoint(historyHash string, cp *ConversationChec
 	cp.CreatedAt = now
 	cp.LastUsedAt = now
 	cp.ByteSize = estimateCheckpointBytes(cp)
+	if unreplayableReason := checkpointReplayabilityError(cp); unreplayableReason != "" {
+		m.deleteCheckpoint(key)
+		m.debugf("cursor checkpoint skipped: conv=%s reason=%s", cp.ConversationID, unreplayableReason)
+		return
+	}
 
 	m.mu.Lock()
 	maxBytes := m.maxCheckpointBytes
@@ -2150,6 +2156,21 @@ func estimateCheckpointBytes(cp *ConversationCheckpoint) int {
 		n += len(k) + len(v)
 	}
 	return n
+}
+
+// checkpointReplayabilityError verifies that ConversationState and every individual
+// KV blob fit within the outbound Connect frame cap (WriteConnectFrame) so resuming
+// from a cached checkpoint cannot fail mid-turn on GetBlobResult or initial RunRequest.
+func checkpointReplayabilityError(cp *ConversationCheckpoint) string {
+	if len(cp.State) > maxReplayableCheckpointComponentBytes {
+		return fmt.Sprintf("state_exceeds_outbound_frame(%d>%d)", len(cp.State), maxReplayableCheckpointComponentBytes)
+	}
+	for _, v := range cp.Blobs {
+		if len(v) > maxReplayableCheckpointComponentBytes {
+			return fmt.Sprintf("blob_exceeds_outbound_frame(%d>%d)", len(v), maxReplayableCheckpointComponentBytes)
+		}
+	}
+	return ""
 }
 
 func (m *SessionManager) storePaused(ps *pausedSession, batch []ToolCallRequest) {
