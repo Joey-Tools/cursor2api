@@ -117,6 +117,7 @@ type AgentRunRequest struct {
 	ConversationID             string              `json:"conversationId,omitempty"`
 	CustomSystemPrompt         string              `json:"customSystemPrompt,omitempty"`
 	ClientSupportsInlineImages bool                `json:"clientSupportsInlineImages,omitempty"`
+	EmitModelCallUsage         bool                `json:"emitModelCallUsage,omitempty"`
 }
 
 // ModelDetails carries legacy model selection metadata alongside RequestedModel.
@@ -283,10 +284,23 @@ type InteractionUpdate struct {
 	ToolCallCompleted  json.RawMessage           `json:"toolCallCompleted,omitempty"`
 	PartialToolCall    json.RawMessage           `json:"partialToolCall,omitempty"`
 	ToolRequestsListed *ToolRequestsListedUpdate `json:"toolRequestsListed,omitempty"`
+	ModelCallCompleted *ModelCallCompletedUpdate `json:"modelCallCompleted,omitempty"`
 	TurnEnded          *TurnEndedUpdate          `json:"turnEnded,omitempty"`
 	Heartbeat          *struct{}                 `json:"heartbeat,omitempty"`
 	TokenDelta         *TokenDeltaUpdate         `json:"tokenDelta,omitempty"`
 	StepCompleted      json.RawMessage           `json:"stepCompleted,omitempty"`
+}
+
+// ModelCallCompletedUpdate reports exact per-LLM-call token usage when
+// AgentRunRequest.EmitModelCallUsage is enabled (unlike TurnEndedUpdate, which
+// reports the cumulative sum across all sub-turns in the AgentService/Run stream).
+type ModelCallCompletedUpdate struct {
+	ModelCallID      string    `json:"modelCallId,omitempty"`
+	InputTokens      FlexInt64 `json:"inputTokens,omitempty"`
+	OutputTokens     FlexInt64 `json:"outputTokens,omitempty"`
+	CacheReadTokens  FlexInt64 `json:"cacheReadTokens,omitempty"`
+	CacheWriteTokens FlexInt64 `json:"cacheWriteTokens,omitempty"`
+	ReasoningTokens  FlexInt64 `json:"reasoningTokens,omitempty"`
 }
 
 type TokenDeltaUpdate struct {

@@ -183,25 +183,26 @@ type SessionManager struct {
 }
 
 type pausedSession struct {
-	id               string
-	clientSessionID  string
-	accountKey       string
-	modelFingerprint string
-	systemPromptHash string
-	toolsHash        string
-	stream           Stream
-	cancel           context.CancelFunc
-	blobs            map[string]string
-	lastCheckpoint   json.RawMessage
-	reqCtx           *RequestContext
-	tools            []McpToolDefinition
-	pending          map[string]ToolCallRequest // toolCallID -> request metadata
-	pausedAt         time.Time
-	expireTimer      *time.Timer
-	keys             []string
-	recvCh           chan recvItem
-	doneCh           chan struct{}
-	closeOnce        sync.Once
+	id                       string
+	clientSessionID          string
+	accountKey               string
+	modelFingerprint         string
+	systemPromptHash         string
+	toolsHash                string
+	stream                   Stream
+	cancel                   context.CancelFunc
+	blobs                    map[string]string
+	lastCheckpoint           json.RawMessage
+	lastCheckpointUsedTokens int64
+	reqCtx                   *RequestContext
+	tools                    []McpToolDefinition
+	pending                  map[string]ToolCallRequest // toolCallID -> request metadata
+	pausedAt                 time.Time
+	expireTimer              *time.Timer
+	keys                     []string
+	recvCh                   chan recvItem
+	doneCh                   chan struct{}
+	closeOnce                sync.Once
 }
 
 type recvItem struct {
@@ -638,6 +639,7 @@ func (m *SessionManager) startTurnOnce(ctx context.Context, input RunTurnInput, 
 		ConversationID:             convID,
 		CustomSystemPrompt:         customSystemPrompt,
 		ClientSupportsInlineImages: true,
+		EmitModelCallUsage:         true,
 	}
 	if len(input.Tools) > 0 {
 		runReq.McpTools = &McpTools{McpTools: input.Tools}
@@ -1061,23 +1063,25 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 	}()
 
 	var (
-		textBuf          strings.Builder
-		thinkingBuf      strings.Builder
-		usage            Usage
-		expectedCalls    int
-		inlineHandled    int
-		pendingBatch     []ToolCallRequest
-		graceTimer       *time.Timer
-		graceCh          <-chan time.Time
-		idleTimeout      = m.getStreamIdleTimeout()
-		idleMu           sync.Mutex
-		idleStopped      bool
-		idleTimer        *time.Timer
-		idleGen          uint64
-		stalled          atomic.Bool
-		sawTokenDelta    bool
-		streamedTokens   int64
-		accumulatedRunes int64
+		textBuf            strings.Builder
+		thinkingBuf        strings.Builder
+		usage              Usage
+		lastModelCallUsage Usage
+		hasModelCallUsage  bool
+		expectedCalls      int
+		inlineHandled      int
+		pendingBatch       []ToolCallRequest
+		graceTimer         *time.Timer
+		graceCh            <-chan time.Time
+		idleTimeout        = m.getStreamIdleTimeout()
+		idleMu             sync.Mutex
+		idleStopped        bool
+		idleTimer          *time.Timer
+		idleGen            uint64
+		stalled            atomic.Bool
+		sawTokenDelta      bool
+		streamedTokens     int64
+		accumulatedRunes   int64
 	)
 
 	stopGrace := func() {
@@ -1151,11 +1155,15 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 			stopTurnCancel = nil
 		}
 		m.storePaused(ps, pendingBatch)
+		turnUsage := usage
+		if hasModelCallUsage {
+			turnUsage = lastModelCallUsage
+		}
 		return &TurnResult{
 			Text:         textBuf.String(),
 			Thinking:     thinkingBuf.String(),
 			ToolCalls:    pendingBatch,
-			Usage:        usage,
+			Usage:        turnUsage,
 			FinishReason: "tool_calls",
 		}
 	}
@@ -1253,11 +1261,17 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 
 			if len(msg.ConversationCheckpointUpdate) > 0 {
 				ps.lastCheckpoint = append(json.RawMessage(nil), msg.ConversationCheckpointUpdate...)
-				if len(pendingBatch) > 0 {
-					var cpMeta struct {
-						PendingToolCalls []string `json:"pendingToolCalls"`
+				var cpMeta struct {
+					PendingToolCalls []string `json:"pendingToolCalls"`
+					TokenDetails     *struct {
+						UsedTokens FlexInt64 `json:"usedTokens"`
+					} `json:"tokenDetails"`
+				}
+				if json.Unmarshal(ps.lastCheckpoint, &cpMeta) == nil {
+					if cpMeta.TokenDetails != nil && cpMeta.TokenDetails.UsedTokens > 0 {
+						ps.lastCheckpointUsedTokens = int64(cpMeta.TokenDetails.UsedTokens)
 					}
-					if json.Unmarshal(ps.lastCheckpoint, &cpMeta) == nil && len(cpMeta.PendingToolCalls) > 0 {
+					if len(pendingBatch) > 0 && len(cpMeta.PendingToolCalls) > 0 {
 						if batchCoversPendingIDs(pendingBatch, cpMeta.PendingToolCalls) {
 							return pauseAndReturn(), nil
 						}
@@ -1521,13 +1535,38 @@ func (m *SessionManager) driveUntilPauseOrDone(ctx context.Context, ps *pausedSe
 						graceCh = graceTimer.C
 					}
 				}
+				if u.ModelCallCompleted != nil {
+					lastModelCallUsage = Usage{
+						InputTokens:      int64(u.ModelCallCompleted.InputTokens),
+						OutputTokens:     int64(u.ModelCallCompleted.OutputTokens),
+						CacheReadTokens:  int64(u.ModelCallCompleted.CacheReadTokens),
+						CacheWriteTokens: int64(u.ModelCallCompleted.CacheWriteTokens),
+						ReasoningTokens:  int64(u.ModelCallCompleted.ReasoningTokens),
+					}
+					hasModelCallUsage = true
+				}
 				if u.TurnEnded != nil {
-					usage = Usage{
-						InputTokens:      int64(u.TurnEnded.InputTokens),
-						OutputTokens:     int64(u.TurnEnded.OutputTokens),
-						CacheReadTokens:  int64(u.TurnEnded.CacheReadTokens),
-						CacheWriteTokens: int64(u.TurnEnded.CacheWriteTokens),
-						ReasoningTokens:  int64(u.TurnEnded.ReasoningTokens),
+					// Cursor's TurnEndedUpdate sums token usage across every internal model
+					// call in the AgentService/Run stream (e.g. 40 tool sub-turns -> millions
+					// of prompt_tokens), which causes OpenAI clients like Copilot Desktop to
+					// think the context window overflowed and prematurely compact. Prefer the
+					// exact per-call ModelCallCompletedUpdate when available.
+					if hasModelCallUsage {
+						usage = lastModelCallUsage
+					} else {
+						usage = Usage{
+							InputTokens:      int64(u.TurnEnded.InputTokens),
+							OutputTokens:     int64(u.TurnEnded.OutputTokens),
+							CacheReadTokens:  int64(u.TurnEnded.CacheReadTokens),
+							CacheWriteTokens: int64(u.TurnEnded.CacheWriteTokens),
+							ReasoningTokens:  int64(u.TurnEnded.ReasoningTokens),
+						}
+						if ps.lastCheckpointUsedTokens > 0 && usage.InputTokens > ps.lastCheckpointUsedTokens*2 {
+							usage.InputTokens = ps.lastCheckpointUsedTokens
+							if usage.CacheReadTokens > usage.InputTokens {
+								usage.CacheReadTokens = usage.InputTokens
+							}
+						}
 					}
 					finishReason := "stop"
 					if maxOutputTokens > 0 && usage.OutputTokens > int64(maxOutputTokens) {
@@ -1571,6 +1610,7 @@ func isPureHeartbeat(msg *AgentServerMessage) bool {
 		len(u.ToolCallCompleted) == 0 &&
 		len(u.PartialToolCall) == 0 &&
 		u.ToolRequestsListed == nil &&
+		u.ModelCallCompleted == nil &&
 		u.TurnEnded == nil &&
 		u.TokenDelta == nil &&
 		len(u.StepCompleted) == 0
