@@ -1572,3 +1572,103 @@ func TestToolRequestsListedBeforeSingleRemainingCallDoesNotDeadlock(t *testing.T
 		t.Fatalf("Turn 2 failed: matched=%v err=%v res=%+v", matched, err, res2)
 	}
 }
+
+func TestPerCallUsagePreventsCumulativeContextOverflow(t *testing.T) {
+	// Case 1: ModelCallCompletedUpdate takes precedence over cumulative TurnEndedUpdate,
+	// and does not falsely trigger finish_reason="length" when cumulative output exceeds maxOutputTokens.
+	var sawEmitFlag bool
+	opener1 := mockOpener{
+		open: func(_ context.Context, initial *AgentClientMessage) (Stream, error) {
+			if initial.RunRequest != nil && initial.RunRequest.EmitModelCallUsage {
+				sawEmitFlag = true
+			}
+			ms := newMockStream(nil)
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TextDelta: &TextDeltaUpdate{Text: "done"},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					ModelCallCompleted: &ModelCallCompletedUpdate{
+						ModelCallID:     "call-last",
+						InputTokens:     180000,
+						OutputTokens:    450,
+						CacheReadTokens: 150000,
+					},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TurnEnded: &TurnEndedUpdate{
+						InputTokens:     4993655,
+						OutputTokens:    41284,
+						CacheReadTokens: 4779944,
+					},
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm1 := NewSessionManager(opener1, time.Minute)
+	defer sm1.Close()
+
+	res1, err := sm1.StartTurn(context.Background(), RunTurnInput{
+		Model:           UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText:        "hi",
+		MaxOutputTokens: 32768,
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("Case 1 StartTurn: %v", err)
+	}
+	if !sawEmitFlag {
+		t.Fatal("expected AgentRunRequest.EmitModelCallUsage=true")
+	}
+	if res1.FinishReason != "stop" {
+		t.Fatalf("expected finish_reason=stop, got %q", res1.FinishReason)
+	}
+	if res1.Usage.InputTokens != 180000 || res1.Usage.OutputTokens != 450 || res1.Usage.CacheReadTokens != 150000 {
+		t.Fatalf("expected exact per-call usage (180000/450/150000), got %+v", res1.Usage)
+	}
+
+	// Case 2: Without ModelCallCompletedUpdate, cumulative TurnEndedUpdate is bounded by
+	// ConversationCheckpointUpdate.tokenDetails.usedTokens so clients never mis-trigger compaction.
+	opener2 := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ConversationCheckpointUpdate: json.RawMessage(`{"tokenDetails":{"usedTokens":199261,"maxTokens":1000000}}`),
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TextDelta: &TextDeltaUpdate{Text: "ok"},
+				},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{
+					TurnEnded: &TurnEndedUpdate{
+						InputTokens:     4993655,
+						OutputTokens:    500,
+						CacheReadTokens: 4779944,
+					},
+				},
+			}}
+			return ms, nil
+		},
+	}
+
+	sm2 := NewSessionManager(opener2, time.Minute)
+	defer sm2.Close()
+
+	res2, err := sm2.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "hi",
+	}, TurnCallbacks{})
+	if err != nil {
+		t.Fatalf("Case 2 StartTurn: %v", err)
+	}
+	if res2.Usage.InputTokens != 199261 || res2.Usage.CacheReadTokens != 199261 {
+		t.Fatalf("expected checkpoint-bounded usage (199261/199261), got %+v", res2.Usage)
+	}
+}
