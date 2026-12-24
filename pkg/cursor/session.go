@@ -148,6 +148,11 @@ type RunTurnInput struct {
 	PrefixHistoryHash string
 	DeltaUserText     string
 	DeltaImages       []ImageAttachment
+
+	// Optional lazy builder for UserText/Images, invoked only when a full-history
+	// turn is actually needed (i.e. no checkpoint matched or checkpoint resume failed
+	// before emitting output). Avoids decoding large historical images on hot hits.
+	FullPromptFunc func() (userText string, images []ImageAttachment, err error)
 }
 
 // ContinueInput specifies the matching context and tool outputs for resuming a paused stream.
@@ -290,6 +295,22 @@ func (m *SessionManager) SaveCheckpoint(historyHash string, cp *ConversationChec
 			break
 		}
 	}
+}
+
+// HasCheckpoint reports whether a non-expired cached checkpoint exists for the
+// given account, model, system prompt, tools, and conversation prefix hash.
+func (m *SessionManager) HasCheckpoint(accountKey string, model UsableModel, systemPrompt string, tools []McpToolDefinition, historyHash string) bool {
+	if historyHash == "" {
+		return false
+	}
+	key := checkpointCacheKey(accountKey, modelFingerprint(model), hashString(systemPrompt), hashTools(tools), historyHash)
+	now := m.now()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.evictExpiredCheckpointsLocked(now)
+	_, ok := m.checkpoints[key]
+	return ok
 }
 
 func (m *SessionManager) lookupCheckpoint(accountKey, modelFP, sysHash, toolsHash, historyHash string) (string, *ConversationCheckpoint) {
@@ -461,6 +482,15 @@ func (m *SessionManager) StartTurn(ctx context.Context, input RunTurnInput, cb T
 			}
 			m.deleteCheckpoint(cpKey)
 		}
+	}
+
+	if input.FullPromptFunc != nil && input.UserText == "" && len(input.Images) == 0 {
+		userText, imgs, err := input.FullPromptFunc()
+		if err != nil {
+			return nil, err
+		}
+		input.UserText = userText
+		input.Images = imgs
 	}
 
 	emitted := false
