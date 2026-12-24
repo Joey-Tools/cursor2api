@@ -503,6 +503,7 @@ func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
 	}
 
 	sm := NewSessionManager(opener, time.Minute)
+	sm.SetMaxCheckpointBytes(64 << 10)
 	defer sm.Close()
 
 	model := UsableModel{ModelID: "gemini-4-neon-high"}
@@ -535,7 +536,7 @@ func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
 		t.Fatalf("expected nil Checkpoint when resumed turn emitted no fresh update, got %+v", res.Checkpoint)
 	}
 
-	// Oversized checkpoint (> 32 MiB) must be skipped without evicting valid entries or overflowing budget.
+	// Oversized checkpoint (> configured cap) must be skipped without evicting valid entries or overflowing budget.
 	oversized := &ConversationCheckpoint{
 		ConversationID:   "conv-huge",
 		AccountKey:       "acct-1",
@@ -543,7 +544,7 @@ func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
 		SystemPromptHash: hashString("sys"),
 		ToolsHash:        hashTools(nil),
 		State:            json.RawMessage(`{"turns":["huge"]}`),
-		Blobs:            map[string]string{"big": string(bytes.Repeat([]byte("x"), defaultMaxCheckpointBytes+1024))},
+		Blobs:            map[string]string{"big": string(bytes.Repeat([]byte("x"), (64<<10)+1024))},
 	}
 	sm.SaveCheckpoint("hist-huge", oversized)
 	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-huge"); cp != nil {
@@ -551,6 +552,24 @@ func TestCheckpointCacheRejectsOversizedAndRequiresFreshUpdate(t *testing.T) {
 	}
 	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-1"); cp == nil {
 		t.Fatal("valid existing checkpoint should not be evicted by an oversized candidate")
+	}
+
+	// A single blob exceeding the 32 MiB outbound Connect frame cap must be excluded
+	// even when total checkpoint cache budget is >= 128 MiB, while multi-blob checkpoints
+	// with individually replayable blobs remain cacheable.
+	sm.SetMaxCheckpointBytes(defaultMaxCheckpointBytes)
+	unreplayable := &ConversationCheckpoint{
+		ConversationID:   "conv-unreplayable",
+		AccountKey:       "acct-1",
+		ModelFingerprint: modelFingerprint(model),
+		SystemPromptHash: hashString("sys"),
+		ToolsHash:        hashTools(nil),
+		State:            json.RawMessage(`{"turns":["u"]}`),
+		Blobs:            map[string]string{"huge-blob": string(make([]byte, maxReplayableCheckpointComponentBytes+1))},
+	}
+	sm.SaveCheckpoint("hist-unreplayable", unreplayable)
+	if _, cp := sm.lookupCheckpoint("acct-1", modelFingerprint(model), hashString("sys"), hashTools(nil), "hist-unreplayable"); cp != nil {
+		t.Fatal("checkpoint with single blob exceeding outbound frame cap must not be cached")
 	}
 }
 
@@ -1670,5 +1689,101 @@ func TestPerCallUsagePreventsCumulativeContextOverflow(t *testing.T) {
 	}
 	if res2.Usage.InputTokens != 199261 || res2.Usage.CacheReadTokens != 199261 {
 		t.Fatalf("expected checkpoint-bounded usage (199261/199261), got %+v", res2.Usage)
+	}
+}
+
+func TestReadConnectFrameAllowsLargeRecvPayloadAndLogsContinueMiss(t *testing.T) {
+	// 1. Inbound frame > 32 MiB (33 MiB) must be accepted by ReadConnectFrame,
+	//    while WriteConnectFrame still enforces the 32 MiB outbound cap.
+	bigPayload := make([]byte, MaxConnectFrameBytes+(1<<20))
+	bigPayload[0] = '{'
+	bigPayload[len(bigPayload)-1] = '}'
+
+	var outBuf bytes.Buffer
+	if err := WriteConnectFrame(&outBuf, 0, bigPayload); err == nil {
+		t.Fatal("expected WriteConnectFrame to reject >32 MiB outbound frame")
+	}
+
+	var inBuf bytes.Buffer
+	var hdr [5]byte
+	hdr[0] = 0
+	hdr[1] = byte(len(bigPayload) >> 24)
+	hdr[2] = byte(len(bigPayload) >> 16)
+	hdr[3] = byte(len(bigPayload) >> 8)
+	hdr[4] = byte(len(bigPayload))
+	inBuf.Write(hdr[:])
+	inBuf.Write(bigPayload)
+
+	_, got, err := ReadConnectFrame(&inBuf)
+	if err != nil {
+		t.Fatalf("ReadConnectFrame rejected 33 MiB inbound frame: %v", err)
+	}
+	if len(got) != len(bigPayload) {
+		t.Fatalf("got %d bytes, want %d", len(got), len(bigPayload))
+	}
+
+	// 2. Header declaring > MaxConnectRecvFrameBytes must still be rejected.
+	var overBuf bytes.Buffer
+	overLen := uint32(MaxConnectRecvFrameBytes + 1)
+	overBuf.Write([]byte{0, byte(overLen >> 24), byte(overLen >> 16), byte(overLen >> 8), byte(overLen)})
+	if _, _, err := ReadConnectFrame(&overBuf); err == nil {
+		t.Fatal("expected ReadConnectFrame to reject frame > MaxConnectRecvFrameBytes")
+	}
+
+	// 3. ContinueWithToolResults logs explicit mismatch reason when tools change.
+	opener := mockOpener{
+		open: func(_ context.Context, _ *AgentClientMessage) (Stream, error) {
+			ms := newMockStream(nil)
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				InteractionUpdate: &InteractionUpdate{ToolRequestsListed: &ToolRequestsListedUpdate{CallCount: 1}},
+			}}
+			ms.inCh <- recvItem{msg: &AgentServerMessage{
+				ExecServerMessage: &ExecServerMessage{
+					ID:     1,
+					ExecID: "e1",
+					McpArgs: &McpArgs{
+						Name:       "copilot-a",
+						ToolName:   "a",
+						ToolCallID: "call_miss_1",
+						Args:       json.RawMessage(`{}`),
+					},
+				},
+			}}
+			return ms, nil
+		},
+	}
+	sm := NewSessionManager(opener, time.Minute)
+	var logs []string
+	sm.SetLogger(func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	defer sm.Close()
+
+	tools1 := []McpToolDefinition{{Name: "copilot-a", ProviderIdentifier: "copilot", ToolName: "a"}}
+	tools2 := []McpToolDefinition{{Name: "copilot-a", ProviderIdentifier: "copilot", ToolName: "a"}, {Name: "copilot-b", ProviderIdentifier: "copilot", ToolName: "b"}}
+	if _, err := sm.StartTurn(context.Background(), RunTurnInput{
+		Model:    UsableModel{ModelID: "gemini-4-neon-high"},
+		UserText: "go",
+		Tools:    tools1,
+	}, TurnCallbacks{}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	_, matched, err := sm.ContinueWithToolResults(context.Background(), ContinueInput{
+		Model:   UsableModel{ModelID: "gemini-4-neon-high"},
+		Tools:   tools2,
+		Results: []ToolResult{{ToolCallID: "call_miss_1", Content: "ok"}},
+	}, TurnCallbacks{})
+	if err != nil || matched {
+		t.Fatalf("expected matched=false err=nil on tools change, got matched=%v err=%v", matched, err)
+	}
+	foundToolsChanged := false
+	for _, l := range logs {
+		if bytes.Contains([]byte(l), []byte("reason=tools_changed")) {
+			foundToolsChanged = true
+			break
+		}
+	}
+	if !foundToolsChanged {
+		t.Fatalf("expected reason=tools_changed log, got %v", logs)
 	}
 }

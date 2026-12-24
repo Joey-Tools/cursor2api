@@ -19,8 +19,12 @@ import (
 const (
 	connectFlagCompressed = 0x01
 	connectFlagEndStream  = 0x02
-	// MaxConnectFrameBytes is the maximum single Connect streaming frame payload size (32 MiB).
+	// MaxConnectFrameBytes is the maximum single outbound Connect streaming frame payload size (32 MiB).
 	MaxConnectFrameBytes = 32 << 20
+	// MaxConnectRecvFrameBytes is the maximum single inbound Connect streaming frame payload size (128 MiB).
+	// Long multi-turn conversations can emit ConversationCheckpointUpdate or KV blob frames > 32 MiB;
+	// rejecting them after upstream inference completes causes expensive full-context client retries.
+	MaxConnectRecvFrameBytes = 128 << 20
 )
 
 // ClientConfig configures the Cursor Connect+JSON HTTP/2 client.
@@ -363,8 +367,8 @@ func ReadConnectFrame(r io.Reader) (byte, []byte, error) {
 	}
 	flags := header[0]
 	length := binary.BigEndian.Uint32(header[1:5])
-	if length > MaxConnectFrameBytes {
-		return 0, nil, fmt.Errorf("connect frame length %d exceeds max %d", length, MaxConnectFrameBytes)
+	if length > MaxConnectRecvFrameBytes {
+		return 0, nil, fmt.Errorf("connect frame length %d exceeds max %d", length, MaxConnectRecvFrameBytes)
 	}
 	payload := make([]byte, length)
 	if length > 0 {
@@ -378,9 +382,12 @@ func ReadConnectFrame(r io.Reader) (byte, []byte, error) {
 			return 0, nil, fmt.Errorf("gzip connect frame: %w", err)
 		}
 		defer zr.Close()
-		decompressed, err := io.ReadAll(io.LimitReader(zr, MaxConnectFrameBytes))
+		decompressed, err := io.ReadAll(io.LimitReader(zr, MaxConnectRecvFrameBytes+1))
 		if err != nil {
 			return 0, nil, fmt.Errorf("decompress connect frame: %w", err)
+		}
+		if len(decompressed) > MaxConnectRecvFrameBytes {
+			return 0, nil, fmt.Errorf("decompressed connect frame exceeds max %d", MaxConnectRecvFrameBytes)
 		}
 		payload = decompressed
 	}
