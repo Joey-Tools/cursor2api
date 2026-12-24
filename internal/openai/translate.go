@@ -486,36 +486,77 @@ func BuildPrompts(messages []ChatMessage, cursorTools []cursor.McpToolDefinition
 
 	currentTurnStart := findCurrentTurnStart(turns)
 
-	// Compress oversized decodable images against the frame budget available after text + tools.
-	if len(slots) > 0 {
-		rawPrompt := renderMultiTurnPrompt(turns, slots)
-		imgBudget := computeImageBase64Budget(systemPrompt, rawPrompt, cursorTools)
-		allImgs := make([]cursor.ImageAttachment, len(slots))
-		for i, sl := range slots {
-			allImgs[i] = sl.img
-		}
-		compressed, _ := compressImagesForBudget(allImgs, imgBudget)
+	// In multi-turn histories, first bulk-evict excess oldest historical images
+	// beyond maxImagesPerRequest in O(N) before running image compression or rendering,
+	// avoiding quadratic work on conversations carrying hundreds of historical thumbnails.
+	if currentTurnStart > 0 && len(slots) > maxImagesPerRequest {
+		excess := len(slots) - maxImagesPerRequest
 		for i := range slots {
-			slots[i].img = compressed[i]
+			if excess <= 0 {
+				break
+			}
+			if !slots[i].dropped && slots[i].turnIdx < currentTurnStart {
+				slots[i].dropped = true
+				excess--
+			}
 		}
 	}
 
-	// If a multi-turn conversation still exceeds image count or frame budget, evict
-	// the oldest historical images first (strictly before currentTurnStart) so the
-	// latest turn stays intact and the session never becomes permanently wedged.
+	// Compress oversized decodable retained images against the available frame budget.
+	if len(slots) > 0 {
+		rawPrompt := renderMultiTurnPrompt(turns, slots)
+		imgBudget := computeImageBase64Budget(systemPrompt, rawPrompt, cursorTools)
+		keptIndices := make([]int, 0, len(slots))
+		keptImgs := make([]cursor.ImageAttachment, 0, len(slots))
+		for i, sl := range slots {
+			if !sl.dropped {
+				keptIndices = append(keptIndices, i)
+				keptImgs = append(keptImgs, sl.img)
+			}
+		}
+		if len(keptImgs) > 0 {
+			compressed, _ := compressImagesForBudget(keptImgs, imgBudget)
+			for j, idx := range keptIndices {
+				slots[idx].img = compressed[j]
+			}
+		}
+	}
+
+	// If a multi-turn conversation still exceeds image base64 or aggregate frame budget
+	// after compression, evict oldest historical images using O(N) incremental size accounting.
 	if currentTurnStart > 0 && len(slots) > 0 {
+		totalB64 := 0
+		for _, sl := range slots {
+			if !sl.dropped {
+				totalB64 += len(sl.img.DataBase64)
+			}
+		}
+		for i := range slots {
+			if totalB64 <= maxAggregateImageBase64Bytes {
+				break
+			}
+			if !slots[i].dropped && slots[i].turnIdx < currentTurnStart {
+				slots[i].dropped = true
+				totalB64 -= len(slots[i].img.DataBase64)
+			}
+		}
+		// Now at most maxImagesPerRequest (16) retained images remain; reconcile against
+		// exact rendered prompt + tools budget in at most a handful of steps.
 		for {
-			kept := collectKeptImages(slots)
 			promptCandidate := renderMultiTurnPrompt(turns, slots)
-			if validateAggregatePayloadBudget(systemPrompt, promptCandidate, kept, cursorTools) == nil {
+			imgBudget := computeImageBase64Budget(systemPrompt, promptCandidate, cursorTools)
+			if totalB64 <= imgBudget {
 				break
 			}
 			evicted := false
 			for i := range slots {
 				if !slots[i].dropped && slots[i].turnIdx < currentTurnStart {
 					slots[i].dropped = true
+					totalB64 -= len(slots[i].img.DataBase64)
 					evicted = true
-					break
+					if totalB64 <= imgBudget {
+						break
+					}
 				}
 			}
 			if !evicted {

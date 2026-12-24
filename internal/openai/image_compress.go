@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -101,17 +102,23 @@ func tryCompressImage(att cursor.ImageAttachment, maxDim, jpegQuality int) (curs
 		return att, false
 	}
 
-	src, _, err := image.Decode(bytes.NewReader(raw))
+	src, format, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return att, false
 	}
 
-	dstW, dstH := fitDimensions(cfg.Width, cfg.Height, maxDim)
-	var rendered image.Image
-	if dstW < cfg.Width || dstH < cfg.Height {
-		rendered = resizeImageBilinear(src, dstW, dstH)
-	} else {
-		rendered = flattenAlphaToWhite(src)
+	flat := flattenAlphaToWhite(src)
+	if format == "jpeg" {
+		if orient := readJPEGExifOrientation(raw); orient >= 2 && orient <= 8 {
+			flat = applyExifOrientation(flat, orient)
+		}
+	}
+
+	curW, curH := flat.Bounds().Dx(), flat.Bounds().Dy()
+	dstW, dstH := fitDimensions(curW, curH, maxDim)
+	var rendered image.Image = flat
+	if dstW < curW || dstH < curH {
+		rendered = resizeFlatBilinear(flat, dstW, dstH)
 	}
 
 	var buf bytes.Buffer
@@ -129,6 +136,130 @@ func tryCompressImage(att cursor.ImageAttachment, maxDim, jpegQuality int) (curs
 		Height:     dstH,
 		Filename:   replaceExtJPEG(att.Filename),
 	}, true
+}
+
+// readJPEGExifOrientation scans JPEG APP1 segments for an Exif TIFF header and
+// returns IFD0 Orientation (tag 0x0112) in [1..8], or 1 if absent/unreadable.
+func readJPEGExifOrientation(data []byte) int {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return 1
+	}
+	pos := 2
+	for pos+4 <= len(data) {
+		if data[pos] != 0xFF {
+			return 1
+		}
+		for pos < len(data) && data[pos] == 0xFF {
+			pos++
+		}
+		if pos >= len(data) {
+			return 1
+		}
+		marker := data[pos]
+		pos++
+		// SOS (0xDA) or EOI (0xD9) ends header metadata.
+		if marker == 0xDA || marker == 0xD9 {
+			return 1
+		}
+		// Standalone markers without length.
+		if (marker >= 0xD0 && marker <= 0xD7) || marker == 0x01 {
+			continue
+		}
+		if pos+2 > len(data) {
+			return 1
+		}
+		segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+		if segLen < 2 || pos+segLen > len(data) {
+			return 1
+		}
+		seg := data[pos+2 : pos+segLen]
+		pos += segLen
+
+		if marker == 0xE1 && len(seg) >= 14 && string(seg[:6]) == "Exif\x00\x00" {
+			if orient := parseTIFFOrientation(seg[6:]); orient >= 1 && orient <= 8 {
+				return orient
+			}
+		}
+	}
+	return 1
+}
+
+func parseTIFFOrientation(tiff []byte) int {
+	if len(tiff) < 8 {
+		return 1
+	}
+	var bo binary.ByteOrder
+	switch string(tiff[:2]) {
+	case "II":
+		bo = binary.LittleEndian
+	case "MM":
+		bo = binary.BigEndian
+	default:
+		return 1
+	}
+	if bo.Uint16(tiff[2:4]) != 0x002A {
+		return 1
+	}
+	ifdOff := int(bo.Uint32(tiff[4:8]))
+	if ifdOff < 8 || ifdOff+2 > len(tiff) {
+		return 1
+	}
+	count := int(bo.Uint16(tiff[ifdOff : ifdOff+2]))
+	entryPos := ifdOff + 2
+	for i := 0; i < count; i++ {
+		if entryPos+12 > len(tiff) {
+			break
+		}
+		tag := bo.Uint16(tiff[entryPos : entryPos+2])
+		typ := bo.Uint16(tiff[entryPos+2 : entryPos+4])
+		cnt := bo.Uint32(tiff[entryPos+4 : entryPos+8])
+		if tag == 0x0112 && typ == 3 && cnt >= 1 {
+			val := int(bo.Uint16(tiff[entryPos+8 : entryPos+10]))
+			if val >= 1 && val <= 8 {
+				return val
+			}
+			return 1
+		}
+		entryPos += 12
+	}
+	return 1
+}
+
+// applyExifOrientation transforms an opaque RGBA image according to EXIF Orientation (2..8).
+func applyExifOrientation(src *image.RGBA, orientation int) *image.RGBA {
+	w, h := src.Bounds().Dx(), src.Bounds().Dy()
+	dstW, dstH := w, h
+	if orientation >= 5 && orientation <= 8 {
+		dstW, dstH = h, w
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var dx, dy int
+			switch orientation {
+			case 2: // flip horizontal
+				dx, dy = w-1-x, y
+			case 3: // rotate 180
+				dx, dy = w-1-x, h-1-y
+			case 4: // flip vertical
+				dx, dy = x, h-1-y
+			case 5: // transpose
+				dx, dy = y, x
+			case 6: // rotate 90 CW
+				dx, dy = h-1-y, x
+			case 7: // transverse
+				dx, dy = h-1-y, w-1-x
+			case 8: // rotate 270 CW (90 CCW)
+				dx, dy = y, w-1-x
+			default:
+				dx, dy = x, y
+			}
+			si := y*src.Stride + x*4
+			di := dy*dst.Stride + dx*4
+			copy(dst.Pix[di:di+4], src.Pix[si:si+4])
+		}
+	}
+	return dst
 }
 
 func fitDimensions(w, h, maxDim int) (int, int) {
@@ -211,18 +342,15 @@ func flattenAlphaToWhite(src image.Image) *image.RGBA {
 	return dst
 }
 
-// resizeImageBilinear resamples src to (dstW, dstH) with bilinear interpolation
-// and alpha compositing onto white.
-func resizeImageBilinear(src image.Image, dstW, dstH int) *image.RGBA {
-	sb := src.Bounds()
+// resizeFlatBilinear resamples an already alpha-flattened RGBA image to (dstW, dstH).
+func resizeFlatBilinear(flat *image.RGBA, dstW, dstH int) *image.RGBA {
+	sb := flat.Bounds()
 	srcW, srcH := sb.Dx(), sb.Dy()
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	if srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 {
 		return dst
 	}
 
-	// Pre-flatten source into contiguous RGBA bytes for fast inner-loop indexing.
-	flat := flattenAlphaToWhite(src)
 	stride := flat.Stride
 	pix := flat.Pix
 

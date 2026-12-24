@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
@@ -973,5 +975,118 @@ func TestOversizedPNGAutoCompressesAndMultiTurnEvictsOldestImages(t *testing.T) 
 	cpRun := capturedRuns[len(capturedRuns)-1]
 	if string(cpRun.ConversationState) != `{"turns":["ok"]}` || cpRun.Action.UserMessageAction.UserMessage.Text != "summarize please" {
 		t.Fatalf("expected checkpoint resume with delta text only, got state=%s text=%q", string(cpRun.ConversationState), cpRun.Action.UserMessageAction.UserMessage.Text)
+	}
+}
+
+func makeJPEGWithExifOrientation(t *testing.T, w, h int, orient uint16) []byte {
+	t.Helper()
+	// Left half red, right half blue so 90° CW (orient=6) puts red on top and blue on bottom.
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if x < w/2 {
+				img.SetRGBA(x, y, color.RGBA{R: 220, G: 20, B: 20, A: 255})
+			} else {
+				img.SetRGBA(x, y, color.RGBA{R: 20, G: 20, B: 220, A: 255})
+			}
+		}
+	}
+	var jpgBuf bytes.Buffer
+	if err := jpeg.Encode(&jpgBuf, img, &jpeg.Options{Quality: 100}); err != nil {
+		t.Fatal(err)
+	}
+	raw := jpgBuf.Bytes()
+	if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xD8 {
+		t.Fatalf("unexpected JPEG header")
+	}
+
+	// Build minimal APP1 Exif segment (little-endian TIFF with 1 IFD0 entry: tag 0x0112 SHORT).
+	var tiff bytes.Buffer
+	tiff.WriteString("II")
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x002A))
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(8))      // IFD0 offset
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(1))      // 1 entry
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0x0112)) // Orientation tag
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(3))      // SHORT
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(1))      // count = 1
+	_ = binary.Write(&tiff, binary.LittleEndian, orient)         // orientation value
+	_ = binary.Write(&tiff, binary.LittleEndian, uint16(0))      // padding
+	_ = binary.Write(&tiff, binary.LittleEndian, uint32(0))      // next IFD offset = 0
+
+	app1Payload := append([]byte("Exif\x00\x00"), tiff.Bytes()...)
+	var out bytes.Buffer
+	out.Write(raw[:2]) // SOI
+	out.Write([]byte{0xFF, 0xE1})
+	_ = binary.Write(&out, binary.BigEndian, uint16(len(app1Payload)+2))
+	out.Write(app1Payload)
+	out.Write(raw[2:])
+	return out.Bytes()
+}
+
+func TestExifOrientationPreservedAndBulkHistoricalEviction(t *testing.T) {
+	// 1. Landscape 400x200 JPEG with EXIF Orientation 6 (90° CW) must rotate to portrait 200x400
+	//    with red on top and blue on bottom when compressed.
+	exifJPG := makeJPEGWithExifOrientation(t, 400, 200, 6)
+	att := cursor.ImageAttachment{
+		DataBase64: base64.StdEncoding.EncodeToString(exifJPG),
+		MimeType:   "image/jpeg",
+		Width:      400,
+		Height:     200,
+	}
+	shrunk, ok := tryCompressImage(att, 400, 55)
+	if !ok {
+		t.Fatal("expected quality-100 EXIF JPEG to compress smaller at quality 55")
+	}
+	if shrunk.Width != 200 || shrunk.Height != 400 {
+		t.Fatalf("expected rotated portrait 200x400, got %dx%d", shrunk.Width, shrunk.Height)
+	}
+	decBytes, err := base64.StdEncoding.DecodeString(shrunk.DataBase64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decImg, _, err := image.Decode(bytes.NewReader(decBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	topR, _, topB, _ := decImg.At(100, 50).RGBA()
+	botR, _, botB, _ := decImg.At(100, 350).RGBA()
+	if !(topR > topB && botB > botR) {
+		t.Fatalf("expected red on top and blue on bottom after EXIF orient=6 rotation, got top=(R=%d,B=%d) bot=(R=%d,B=%d)", topR, topB, botR, botB)
+	}
+
+	// 2. Bulk historical eviction with 500 historical images must stay linear and retain latest 16.
+	tinyPNG := makeTestPNGBase64(t, 1, 1)
+	msgs := make([]ChatMessage, 0, 502)
+	var histParts []map[string]any
+	for i := 0; i < 500; i++ {
+		histParts = append(histParts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]string{"url": "data:image/png;base64," + tinyPNG},
+		})
+	}
+	histRaw, _ := json.Marshal(histParts)
+	msgs = append(msgs,
+		ChatMessage{Role: "user", Content: histRaw},
+		ChatMessage{Role: "assistant", Content: json.RawMessage(`"seen"`)},
+		ChatMessage{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"latest"},{"type":"image_url","image_url":{"url":"data:image/png;base64,` + makeTestPNGBase64(t, 4, 4) + `"}}]`)},
+	)
+
+	start := time.Now()
+	_, prompt, kept, err := BuildPrompts(msgs, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("BuildPrompts with 501 images failed: %v", err)
+	}
+	if len(kept) != maxImagesPerRequest {
+		t.Fatalf("expected %d kept images, got %d", maxImagesPerRequest, len(kept))
+	}
+	if kept[len(kept)-1].Width != 4 || kept[len(kept)-1].Height != 4 {
+		t.Fatalf("expected latest 4x4 image preserved last, got %+v", kept[len(kept)-1])
+	}
+	if strings.Count(prompt, "[earlier image omitted due to upstream frame size limit]") != 501-maxImagesPerRequest {
+		t.Fatalf("unexpected omitted count in prompt: %d", strings.Count(prompt, "[earlier image omitted due to upstream frame size limit]"))
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected linear O(N) bulk eviction (<2s), took %v", elapsed)
 	}
 }
