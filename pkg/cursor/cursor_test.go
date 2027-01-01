@@ -1787,3 +1787,88 @@ func TestReadConnectFrameAllowsLargeRecvPayloadAndLogsContinueMiss(t *testing.T)
 		t.Fatalf("expected reason=tools_changed log, got %v", logs)
 	}
 }
+
+func TestTokenProviderShouldLogoutReturnsReLoginRequiredAndRecoversOnRelogin(t *testing.T) {
+	now := time.Date(2027, 1, 1, 18, 0, 0, 0, time.UTC)
+	// Case 1: HTTP 200 with shouldLogout: true & empty access_token (actual api2.cursor.sh behavior),
+	// even while token is still within refreshSkew before exp -> must surface ErrAuthReLoginRequired immediately.
+	expiringJWT := makeTestJWT(now.Add(2*time.Minute), "user-1")
+	freshJWT := makeTestJWT(now.Add(24*time.Hour), "user-1")
+
+	mode := "should_logout"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/oauth/token" {
+			http.NotFound(w, r)
+			return
+		}
+		switch mode {
+		case "should_logout":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "",
+				"id_token":     "",
+				"shouldLogout": true,
+			})
+		case "invalid_grant":
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":             "invalid_grant",
+				"error_description": "refresh token expired",
+			})
+		}
+	}))
+	defer srv.Close()
+
+	authPath := filepath.Join(t.TempDir(), "auth.json")
+	if err := os.WriteFile(authPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"rt-expired"}`, expiringJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tp := NewTokenProvider(AuthConfig{
+		AuthFile:   authPath,
+		Endpoint:   srv.URL,
+		HTTPClient: srv.Client(),
+		Now:        func() time.Time { return now },
+	})
+
+	_, err := tp.AccessToken(context.Background())
+	if !errors.Is(err, ErrAuthReLoginRequired) {
+		t.Fatalf("expected ErrAuthReLoginRequired on shouldLogout=true, got %v", err)
+	}
+
+	// Case 2: HTTP 400 invalid_grant also wraps ErrAuthReLoginRequired.
+	mode = "invalid_grant"
+	_, err = tp.AccessToken(context.Background())
+	if !errors.Is(err, ErrAuthReLoginRequired) {
+		t.Fatalf("expected ErrAuthReLoginRequired on invalid_grant, got %v", err)
+	}
+
+	// Case 3: User runs `agent login` and updates auth.json -> same TokenProvider recovers without restart.
+	if err := os.WriteFile(authPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"rt-fresh"}`, freshJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := tp.AccessToken(context.Background())
+	if err != nil || tok != freshJWT {
+		t.Fatalf("expected hot reload of fresh token after re-login, got match=%v err=%v", tok == freshJWT, err)
+	}
+
+	// Case 4: DPoP (session_rt_) refresh token is a local refresh limitation, not upstream revocation:
+	// preserve a still-unexpired accessToken during refreshSkew, and require re-login once actually expired.
+	dpopPath := filepath.Join(t.TempDir(), "dpop-auth.json")
+	if err := os.WriteFile(dpopPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"session_rt_dpop"}`, expiringJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	curNow := now
+	tpDPoP := NewTokenProvider(AuthConfig{
+		AuthFile: dpopPath,
+		Endpoint: srv.URL,
+		Now:      func() time.Time { return curNow },
+	})
+	tok, err = tpDPoP.AccessToken(context.Background())
+	if err != nil || tok != expiringJWT {
+		t.Fatalf("expected unexpired DPoP access token to remain usable within skew, got match=%v err=%v", tok == expiringJWT, err)
+	}
+	curNow = now.Add(3 * time.Minute)
+	if _, err = tpDPoP.AccessToken(context.Background()); !errors.Is(err, ErrAuthReLoginRequired) {
+		t.Fatalf("expected ErrAuthReLoginRequired once DPoP access token actually expired, got %v", err)
+	}
+}

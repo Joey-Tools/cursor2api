@@ -140,7 +140,7 @@ func (s *Server) handleCapabilitiesReprobe(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	models, err := s.cfg.Catalog.List(r.Context())
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "upstream_error", fmt.Sprintf("failed to list Cursor models: %v", err))
+		writeUpstreamError(w, fmt.Errorf("failed to list Cursor models: %w", err))
 		return
 	}
 
@@ -661,6 +661,10 @@ func writeUpstreamError(w http.ResponseWriter, err error) {
 	if errors.As(err, &rve) {
 		status = http.StatusBadRequest
 		errType = "invalid_request_error"
+	} else if errors.Is(err, cursor.ErrAuthReLoginRequired) {
+		status = http.StatusUnauthorized
+		errType = "authentication_error"
+		errCode = "cursor_relogin_required"
 	} else if errors.As(err, &ce) {
 		errCode = ce.Code
 		switch ce.Code {

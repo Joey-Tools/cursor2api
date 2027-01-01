@@ -1090,3 +1090,49 @@ func TestExifOrientationPreservedAndBulkHistoricalEviction(t *testing.T) {
 		t.Fatalf("expected linear O(N) bulk eviction (<2s), took %v", elapsed)
 	}
 }
+
+func TestAuthReLoginRequiredMapsToHTTP401(t *testing.T) {
+	reloginErr := cursor.ErrAuthReLoginRequired
+	opener := fakeOpener{
+		fn: func(_ context.Context, _ *cursor.AgentClientMessage) (cursor.Stream, error) {
+			return nil, reloginErr
+		},
+	}
+	cat := cursor.NewModelCatalog(func(context.Context) ([]cursor.UsableModel, error) {
+		return nil, reloginErr
+	}, time.Minute)
+	sm := cursor.NewSessionManager(opener, time.Minute)
+	t.Cleanup(sm.Close)
+
+	srv := NewServer(ServerConfig{
+		AuthToken:    "test-tok",
+		DefaultModel: "gemini-4-neon-high",
+		Catalog:      cat,
+		Sessions:     sm,
+	})
+
+	// 1. /v1/chat/completions returns HTTP 401 + cursor_relogin_required + agent login hint.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"gemini-4-neon-high","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer test-tok")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("chat completions expected 401, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatal(err)
+	}
+	if env.Error.Type != "authentication_error" || env.Error.Code != "cursor_relogin_required" || !strings.Contains(env.Error.Message, "agent login") {
+		t.Fatalf("unexpected error envelope: %+v", env)
+	}
+
+	// 2. /v1/models also returns HTTP 401 when upstream Cursor session needs re-login.
+	reqModels := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqModels.Header.Set("Authorization", "Bearer test-tok")
+	recModels := httptest.NewRecorder()
+	srv.ServeHTTP(recModels, reqModels)
+	if recModels.Code != http.StatusUnauthorized {
+		t.Fatalf("models expected 401, got %d: %s", recModels.Code, recModels.Body.String())
+	}
+}
