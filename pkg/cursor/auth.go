@@ -27,6 +27,18 @@ const (
 // signed out upstream and requires running `agent login` to obtain fresh credentials.
 var ErrAuthReLoginRequired = errors.New("cursor session expired or signed out; run `agent login` to re-authenticate")
 
+// authRefreshError distinguishes an explicit upstream invalidation (e.g. shouldLogout,
+// HTTP 401/403, invalid_grant) from local refresh limitations (such as unsupported DPoP
+// refresh tokens) so still-unexpired access tokens are only rejected early when upstream
+// actually invalidated the session.
+type authRefreshError struct {
+	err             error
+	upstreamRevoked bool
+}
+
+func (e *authRefreshError) Error() string { return e.err.Error() }
+func (e *authRefreshError) Unwrap() error { return e.err }
+
 // AuthConfig configures how Cursor credentials are loaded and refreshed.
 type AuthConfig struct {
 	APIKey         string
@@ -161,13 +173,14 @@ func (p *TokenProvider) AccessToken(ctx context.Context) (string, error) {
 	}
 
 	if err := p.refreshOAuthLocked(ctx); err != nil {
-		// If upstream explicitly invalidated the session (e.g. shouldLogout: true or invalid_grant),
-		// surface the re-login error immediately instead of reusing a revoked token.
-		if errors.Is(err, ErrAuthReLoginRequired) {
+		// If upstream explicitly invalidated the session (e.g. shouldLogout: true, HTTP 401/403,
+		// or invalid_grant), surface the re-login error immediately instead of reusing a revoked token.
+		var refreshErr *authRefreshError
+		if errors.As(err, &refreshErr) && refreshErr.upstreamRevoked {
 			return "", err
 		}
-		// For transient refresh failures (e.g. network hiccup/5xx), still allow the existing
-		// token if it has not strictly passed exp yet.
+		// For transient refresh failures or local-only limitations (e.g. unsupported DPoP refresh),
+		// still allow the existing token while it has not strictly passed exp yet.
 		if p.accessToken != "" && (p.expiresAt.IsZero() || p.now().Before(p.expiresAt)) {
 			return p.accessToken, nil
 		}
@@ -345,9 +358,15 @@ func (p *TokenProvider) refreshOAuthLocked(ctx context.Context) error {
 
 	if parsed.ShouldLogout {
 		if detail != "" {
-			return fmt.Errorf("%w (upstream shouldLogout: %s)", ErrAuthReLoginRequired, detail)
+			return &authRefreshError{
+				err:             fmt.Errorf("%w (upstream shouldLogout: %s)", ErrAuthReLoginRequired, detail),
+				upstreamRevoked: true,
+			}
 		}
-		return fmt.Errorf("%w (upstream returned shouldLogout=true)", ErrAuthReLoginRequired)
+		return &authRefreshError{
+			err:             fmt.Errorf("%w (upstream returned shouldLogout=true)", ErrAuthReLoginRequired),
+			upstreamRevoked: true,
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -356,7 +375,10 @@ func (p *TokenProvider) refreshOAuthLocked(ctx context.Context) error {
 			msg = http.StatusText(resp.StatusCode)
 		}
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || strings.EqualFold(parsed.Error, "invalid_grant") {
-			return fmt.Errorf("%w (HTTP %d: %s)", ErrAuthReLoginRequired, resp.StatusCode, msg)
+			return &authRefreshError{
+				err:             fmt.Errorf("%w (HTTP %d: %s)", ErrAuthReLoginRequired, resp.StatusCode, msg),
+				upstreamRevoked: true,
+			}
 		}
 		return fmt.Errorf("refresh cursor oauth token failed (HTTP %d): %s", resp.StatusCode, msg)
 	}

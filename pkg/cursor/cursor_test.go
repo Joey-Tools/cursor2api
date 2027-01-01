@@ -1850,4 +1850,25 @@ func TestTokenProviderShouldLogoutReturnsReLoginRequiredAndRecoversOnRelogin(t *
 	if err != nil || tok != freshJWT {
 		t.Fatalf("expected hot reload of fresh token after re-login, got match=%v err=%v", tok == freshJWT, err)
 	}
+
+	// Case 4: DPoP (session_rt_) refresh token is a local refresh limitation, not upstream revocation:
+	// preserve a still-unexpired accessToken during refreshSkew, and require re-login once actually expired.
+	dpopPath := filepath.Join(t.TempDir(), "dpop-auth.json")
+	if err := os.WriteFile(dpopPath, []byte(fmt.Sprintf(`{"accessToken":%q,"refreshToken":"session_rt_dpop"}`, expiringJWT)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	curNow := now
+	tpDPoP := NewTokenProvider(AuthConfig{
+		AuthFile: dpopPath,
+		Endpoint: srv.URL,
+		Now:      func() time.Time { return curNow },
+	})
+	tok, err = tpDPoP.AccessToken(context.Background())
+	if err != nil || tok != expiringJWT {
+		t.Fatalf("expected unexpired DPoP access token to remain usable within skew, got match=%v err=%v", tok == expiringJWT, err)
+	}
+	curNow = now.Add(3 * time.Minute)
+	if _, err = tpDPoP.AccessToken(context.Background()); !errors.Is(err, ErrAuthReLoginRequired) {
+		t.Fatalf("expected ErrAuthReLoginRequired once DPoP access token actually expired, got %v", err)
+	}
 }
