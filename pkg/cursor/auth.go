@@ -23,6 +23,10 @@ const (
 	refreshSkew          = 5 * time.Minute
 )
 
+// ErrAuthReLoginRequired indicates that the local Cursor session has expired or been
+// signed out upstream and requires running `agent login` to obtain fresh credentials.
+var ErrAuthReLoginRequired = errors.New("cursor session expired or signed out; run `agent login` to re-authenticate")
+
 // AuthConfig configures how Cursor credentials are loaded and refreshed.
 type AuthConfig struct {
 	APIKey         string
@@ -64,6 +68,7 @@ type oauthRefreshRequest struct {
 type oauthRefreshResponse struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
+	ShouldLogout bool   `json:"shouldLogout"`
 	Error        string `json:"error"`
 	Description  string `json:"error_description"`
 }
@@ -149,14 +154,20 @@ func (p *TokenProvider) AccessToken(ctx context.Context) (string, error) {
 	}
 
 	if p.refreshToken == "" {
-		if p.accessToken != "" {
+		if p.accessToken != "" && (p.expiresAt.IsZero() || p.now().Before(p.expiresAt)) {
 			return p.accessToken, nil
 		}
-		return "", errors.New("cursor auth token is expired and no refreshToken is available")
+		return "", fmt.Errorf("%w: no refreshToken available", ErrAuthReLoginRequired)
 	}
 
 	if err := p.refreshOAuthLocked(ctx); err != nil {
-		// If the existing token has not strictly passed exp yet, still allow it.
+		// If upstream explicitly invalidated the session (e.g. shouldLogout: true or invalid_grant),
+		// surface the re-login error immediately instead of reusing a revoked token.
+		if errors.Is(err, ErrAuthReLoginRequired) {
+			return "", err
+		}
+		// For transient refresh failures (e.g. network hiccup/5xx), still allow the existing
+		// token if it has not strictly passed exp yet.
 		if p.accessToken != "" && (p.expiresAt.IsZero() || p.now().Before(p.expiresAt)) {
 			return p.accessToken, nil
 		}
@@ -295,7 +306,7 @@ func (p *TokenProvider) loadFromDiskIfNewerLocked() error {
 
 func (p *TokenProvider) refreshOAuthLocked(ctx context.Context) error {
 	if strings.HasPrefix(p.refreshToken, "session_rt_") {
-		return errors.New("DPoP refresh token detected; re-login with `agent login` to refresh credentials")
+		return fmt.Errorf("%w: DPoP refresh token cannot be refreshed by cursor2api", ErrAuthReLoginRequired)
 	}
 
 	reqBody, err := json.Marshal(oauthRefreshRequest{
@@ -327,13 +338,25 @@ func (p *TokenProvider) refreshOAuthLocked(ctx context.Context) error {
 
 	var parsed oauthRefreshResponse
 	_ = json.Unmarshal(body, &parsed)
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := parsed.Description
-		if msg == "" {
-			msg = parsed.Error
+	detail := strings.TrimSpace(parsed.Description)
+	if detail == "" {
+		detail = strings.TrimSpace(parsed.Error)
+	}
+
+	if parsed.ShouldLogout {
+		if detail != "" {
+			return fmt.Errorf("%w (upstream shouldLogout: %s)", ErrAuthReLoginRequired, detail)
 		}
+		return fmt.Errorf("%w (upstream returned shouldLogout=true)", ErrAuthReLoginRequired)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg := detail
 		if msg == "" {
 			msg = http.StatusText(resp.StatusCode)
+		}
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || strings.EqualFold(parsed.Error, "invalid_grant") {
+			return fmt.Errorf("%w (HTTP %d: %s)", ErrAuthReLoginRequired, resp.StatusCode, msg)
 		}
 		return fmt.Errorf("refresh cursor oauth token failed (HTTP %d): %s", resp.StatusCode, msg)
 	}
